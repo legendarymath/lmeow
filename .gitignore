@@ -1,0 +1,21 @@
+# Installed packages and build output
+node_modules/
+dist/
+
+# Chain data, pool data and monitor data made by running the programs
+data/
+pool-data/
+monitor-data/
+*.sqlite
+*.log
+
+# Wallets and keys. These never belong in a repository.
+lmeow-wallet-*.json
+*wallet*.json
+*-key.json
+*.key.json
+*.cert.json
+pool.json
+explorer.json
+settings.json
+.env

@@ -1,0 +1,38 @@
+{
+  "name": "lmeow",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "LMEOW, the first quantum-resistant memecoin. Node, wallet, miner, pool, explorer and checkpoint signer.",
+  "homepage": "https://lmeow.org",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/legendarymath/lmeow.git"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "node": "node src/node/main.ts",
+    "wallet": "node src/wallet/main.ts",
+    "miner": "node src/miner/main.ts",
+    "pool": "node src/pool/main.ts",
+    "explorer": "node src/monitor/main.ts",
+    "localnet": "node scripts/localnet/start.ts",
+    "pack-wallet": "node scripts/pack/pack.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test --test-concurrency=1 \"src/**/*.test.ts\" \"scripts/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@noble/curves": "2.5.0",
+    "@noble/hashes": "2.5.1",
+    "@noble/post-quantum": "0.8.0",
+    "@scure/base": "2.5.1",
+    "@scure/bip39": "2.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "0.28.2",
+    "typescript": "^7.1.2"
+  }
+}

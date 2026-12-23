@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#080814">
+<meta name="referrer" content="no-referrer">
+<title>LMEOW wallet</title>
+<link rel="icon" href="/skin/icon.png" type="image/png">
+<link rel="preload" href="/skin/fonts/space-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/skin/skin.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body data-view="loading">
+<svg class="defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+ <defs>
+  <symbol id="warning" viewBox="0 0 24 24"><path d="M12 2 1 21h22Z M12 9v5m0 3v.25"/></symbol>
+  <symbol id="icon-lock" viewBox="0 0 24 24"><path d="M4 11h16v10H4zM7.5 11V7.5a4.5 4.5 0 0 1 9 0V11"/></symbol>
+  <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+  <symbol id="spec" viewBox="0 0 24 24"><path d="M5 3h10l4 4v14H5zM14 3v5h5M9 12h6M9 16h4"/></symbol>
+  <symbol id="layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+  <symbol id="send" viewBox="0 0 24 24"><path d="M3 12h17M13 5l7 7-7 7"/></symbol>
+ </defs>
+</svg>
+<a class="skip" href="#app">Skip to content</a>
+<header class="mast">
+ <div class="nav-inner">
+  <div class="brand"><img src="/skin/icon.png" width="44" height="45" alt=""><img src="/skin/wordmark.svg" alt="LMEOW" width="119" height="22"></div>
+  <div class="nav-actions">
+   <button type="button" class="plain-button" id="lock" hidden><svg class="icon" aria-hidden="true"><use href="#icon-lock"/></svg><span>Lock</span></button>
+  </div>
+ </div>
+</header>
+<main>
+<section class="part grid-skin">
+ <div class="wrap wallet">
+  <div class="app" id="app">
+   <h1 class="visually-hidden">LMEOW wallet</h1>
+   <div class="tag" id="net">Connecting</div>
+   <p class="caution" id="test-note" hidden><svg class="icon" aria-hidden="true"><use href="#warning"/></svg><span>Test software for a test network. Coins here have no value.</span></p>
+
+   <p class="msg" id="msg" role="alert" hidden></p>
+   <p class="msg ok" id="pay-wait" role="status" hidden></p>
+
+   <section id="v-loading">
+    <p class="lead">Opening the wallet.</p>
+   </section>
+
+   <section id="v-nokey" hidden>
+    <div id="nokey-lost">
+     <h2>This page lost its <em>session key</em></h2>
+     <p>Close this page and start the wallet again from its shortcut. If you started it in a terminal, open the full address it printed there. It ends with a long code after the # sign.</p>
+    </div>
+    <p id="nokey-pay" hidden>The address is in the terminal window where the wallet is running. It ends with a long code after the # sign.</p>
+   </section>
+
+   <section id="v-start" hidden>
+    <h2>No wallet in this file <em>yet</em></h2>
+    <p>A new wallet gives you 24 words. Those words are the wallet. Keep them on paper and you can rebuild it on any computer.</p>
+    <div class="actions">
+     <button type="button" class="action primary" id="go-create"><svg class="icon" aria-hidden="true"><use href="#layers"/></svg><span>Make a new wallet</span></button>
+     <button type="button" class="action secondary" id="go-restore"><span>I already have 24 words</span></button>
+    </div>
+   </section>
+
+   <section id="v-words" hidden>
+    <h2>Write these 24 words <em>on paper</em></h2>
+    <p>In this order. Anyone who has them can take your coins. If you lose them and this file, nobody can get the coins back. This is the only time the page shows them.</p>
+    <ol class="words" id="words"></ol>
+    <div class="actions">
+     <button type="button" class="action primary" id="words-done"><svg class="icon" aria-hidden="true"><use href="#check"/></svg><span>They are on paper</span></button>
+    </div>
+   </section>
+
+   <section id="v-confirm" hidden>
+    <h2>Check your <em>paper</em></h2>
+    <p>Type the words your paper has at these places.</p>
+    <form id="f-confirm" autocomplete="off">
+     <div id="confirm-fields"></div>
+     <label>Password for this wallet file<input type="password" name="password" autocomplete="new-password" minlength="12" required></label>
+     <label>Same password again<input type="password" name="password2" autocomplete="new-password" minlength="12" required></label>
+     <p class="hint">At least 12 characters, for example four unrelated words. The password protects this file on this computer. The 24 words still work without it.</p>
+     <div class="actions">
+      <button type="submit" class="action primary"><svg class="icon" aria-hidden="true"><use href="#check"/></svg><span>Save the wallet</span></button>
+     </div>
+    </form>
+   </section>
+
+   <section id="v-restore" hidden>
+    <h2>Rebuild a wallet from <em>24 words</em></h2>
+    <form id="f-restore" autocomplete="off">
+     <p class="hint">Only type a phrase that an LMEOW wallet made. Never type the phrase of another coin's wallet here.</p>
+     <label>Your 24 words, with spaces between them<textarea name="phrase" rows="4" spellcheck="false" autocapitalize="off" autocorrect="off" required></textarea></label>
+     <label>New password for this file<input type="password" name="password" autocomplete="new-password" minlength="12" required></label>
+     <label>Same password again<input type="password" name="password2" autocomplete="new-password" minlength="12" required></label>
+     <div class="actions">
+      <button type="submit" class="action primary"><svg class="icon" aria-hidden="true"><use href="#check"/></svg><span>Rebuild the wallet</span></button>
+      <button type="button" class="action secondary" data-back><span>Back</span></button>
+     </div>
+    </form>
+   </section>
+
+   <section id="v-unlock" hidden>
+    <h2>Open your <em>wallet</em></h2>
+    <p class="address" id="unlock-addr"></p>
+    <form id="f-unlock">
+     <label>Wallet password<input type="password" name="password" autocomplete="current-password" required></label>
+     <div class="actions">
+      <button type="submit" class="action primary"><svg class="icon" aria-hidden="true"><use href="#icon-lock"/></svg><span>Open</span></button>
+     </div>
+    </form>
+    <p class="hint" id="idle-note"></p>
+   </section>
+
+   <section id="v-main" hidden>
+    <div class="balance">
+     <p class="label">Balance</p>
+     <p class="amount"><span id="bal">...</span> <span class="unit">LMEOW</span></p>
+     <div class="bal-row">
+      <p class="status-line"><i></i><span id="bal-when">Checking the node</span></p>
+      <button type="button" class="text-link" id="refresh">Refresh</button>
+     </div>
+    </div>
+
+    <div class="addr">
+     <p class="label">Your address</p>
+     <p class="address" id="addr"></p>
+     <p class="hint">This address is protected by two keys, an everyday key and a backup key. Both come from your 24 words.</p>
+     <button type="button" class="text-link" id="copy">Copy address</button>
+    </div>
+
+    <form id="f-send" class="send" autocomplete="off">
+     <h2>Send</h2>
+     <label>To address<input name="to" id="to" spellcheck="false" autocapitalize="off" autocorrect="off" required></label>
+     <label>Amount in LMEOW<input name="amount" inputmode="decimal" required></label>
+     <label>Fee in LMEOW<input name="fee" inputmode="decimal" id="fee"></label>
+     <label>Note, optional<input name="memo" maxlength="80"></label>
+     <div class="actions">
+      <button type="submit" class="action primary"><svg class="icon" aria-hidden="true"><use href="#spec"/></svg><span>Check this send</span></button>
+     </div>
+    </form>
+
+    <div class="history">
+     <h2>History</h2>
+     <ul id="hist"></ul>
+    </div>
+   </section>
+
+   <section id="v-review" hidden>
+    <h2>Send <em>this?</em></h2>
+    <p class="caution" id="r-web" hidden><svg class="icon" aria-hidden="true"><use href="#warning"/></svg><span>A web page filled this in. Check the address and the amount before you send.</span></p>
+    <dl class="rows review">
+     <div><dt>To</dt><dd class="address" id="r-to"></dd></div>
+     <div><dt>Amount</dt><dd id="r-amount"></dd></div>
+     <div><dt>Fee</dt><dd id="r-fee"></dd></div>
+     <div><dt>Total</dt><dd id="r-total"></dd></div>
+     <div><dt>Left after</dt><dd id="r-after"></dd></div>
+     <div><dt id="r-memo-t">Note</dt><dd id="r-memo"></dd></div>
+    </dl>
+    <div id="r-door" hidden></div>
+    <label class="confirm" id="r-self" hidden><input type="checkbox" id="r-self-box"><span>This is my own address. Send to myself anyway.</span></label>
+    <p class="hint" id="r-slow" hidden></p>
+    <p class="hint">A sent transfer cannot be taken back.</p>
+    <div class="actions">
+     <button type="button" class="action primary" id="r-send"><svg class="icon" aria-hidden="true"><use href="#send"/></svg><span>Send now</span></button>
+     <button type="button" class="action secondary" id="r-back"><span>Go back</span></button>
+    </div>
+   </section>
+
+   <section id="v-sent" hidden>
+    <div class="panel">
+     <h2><em>Sent</em></h2>
+     <p id="sent-line"></p>
+     <dl class="rows">
+      <div><dt>To</dt><dd class="address" id="sent-to"></dd></div>
+      <div><dt>Transaction id</dt><dd class="address" id="sent-id"></dd></div>
+     </dl>
+    </div>
+    <div class="actions">
+     <button type="button" class="action primary" id="sent-ok"><span>Back to the wallet</span></button>
+    </div>
+   </section>
+  </div>
+
+  <div class="diagram" aria-hidden="true"><div class="trace"></div><img src="/skin/shield.webp" width="1254" height="1254" alt=""></div>
+ </div>
+</section>
+</main>
+<footer>
+ <div class="nav-inner">
+  <div class="brand"><img src="/skin/icon.png" width="44" height="45" alt=""><img src="/skin/wordmark.svg" alt="LMEOW" width="119" height="22"></div>
+  <div class="foot-text">
+   <p>Signatures use ML-DSA-65, the quantum-resistant standard NIST published in 2024 as FIPS 204. Your key never leaves this computer.</p>
+   <p id="node-line"></p>
+  </div>
+ </div>
+</footer>
+<script src="/pay-request.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

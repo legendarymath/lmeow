@@ -1,0 +1,11 @@
+{
+  "network": "regtest",
+  "nodes": [
+    { "name": "node 1", "url": "http://127.0.0.1:29332" }
+  ],
+  "port": 9350,
+  "dataDir": "../../data/monitor",
+  "thresholds": {
+    "pollSeconds": 5
+  }
+}
