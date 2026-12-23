@@ -2,6 +2,7 @@
   "name": "lmeow",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "LMEOW, the first quantum-resistant memecoin. Node, wallet, miner, pool, explorer and checkpoint signer.",
   "homepage": "https://lmeow.org",

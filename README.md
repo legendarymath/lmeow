@@ -140,4 +140,6 @@ Talk to us on [Telegram](https://t.me/join_lmeow). Run a node. Point a miner at 
 
 ## License
 
-No license has been chosen yet. Until a license file is added here, all rights are reserved.
+The code is released under the [MIT license](LICENSE), like Bitcoin and Dogecoin.
+
+The fonts in `src/skin/fonts` keep their own license, the SIL Open Font License. The LMEOW name, logo and pictures are not part of the MIT license.
