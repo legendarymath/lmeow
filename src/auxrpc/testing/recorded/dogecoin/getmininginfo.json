@@ -1,0 +1,39 @@
+{
+ "method": "getmininginfo",
+ "chain": "dogecoin regtest",
+ "poolCalls": 0,
+ "probeCalls": 1,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. All are kept here. Probes are all kept.",
+ "examples": [],
+ "probes": [
+  {
+   "seq": 647,
+   "time": 1798006090.303,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json"
+   },
+   "request": {
+    "id": "probe-getmininginfo",
+    "jsonrpc": "2.0",
+    "method": "getmininginfo",
+    "params": null
+   },
+   "response": {
+    "result": {
+     "blocks": 320,
+     "currentblocksize": 1259,
+     "currentblockweight": 5036,
+     "currentblocktx": 1,
+     "difficulty": 4.656542373906925e-10,
+     "errors": "",
+     "networkhashps": 9.23076923076923,
+     "pooledtx": 1,
+     "chain": "regtest"
+    },
+    "error": null,
+    "id": "probe-getmininginfo"
+   }
+  }
+ ]
+}

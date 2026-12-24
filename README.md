@@ -59,6 +59,7 @@ Everything that runs the network. The programs are TypeScript that Node.js runs 
 | [`src/wallet`](src/wallet) | The wallet. Command line, a local wallet page, and the Windows desktop app. |
 | [`src/miner`](src/miner) | A small processor miner for tests. Real mining uses Scrypt machines through a pool. |
 | [`src/pool`](src/pool) | A Stratum mining pool with shares, payouts and a status page. |
+| [`src/auxrpc`](src/auxrpc) | The pool bridge. A pool that merge mines Dogecoin uses it to add LMEOW and to pay its miners. New: read its guide first. |
 | [`src/monitor`](src/monitor) | The block explorer and a monitor that raises alerts. |
 | [`src/signer`](src/signer) | The checkpoint signer that pins history during the first 180 days. |
 | [`src/checker`](src/checker) | The plug for an optional second block checker that runs beside a node. |

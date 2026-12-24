@@ -1,0 +1,29 @@
+{
+ "method": "getconnectioncount",
+ "chain": "dogecoin regtest",
+ "poolCalls": 0,
+ "probeCalls": 1,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. All are kept here. Probes are all kept.",
+ "examples": [],
+ "probes": [
+  {
+   "seq": 644,
+   "time": 1798006090.298,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json"
+   },
+   "request": {
+    "id": "probe-getconnectioncount",
+    "jsonrpc": "2.0",
+    "method": "getconnectioncount",
+    "params": null
+   },
+   "response": {
+    "result": 1,
+    "error": null,
+    "id": "probe-getconnectioncount"
+   }
+  }
+ ]
+}

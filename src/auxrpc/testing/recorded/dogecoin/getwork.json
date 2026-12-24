@@ -1,0 +1,33 @@
+{
+ "method": "getwork",
+ "chain": "dogecoin regtest",
+ "poolCalls": 0,
+ "probeCalls": 1,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. All are kept here. Probes are all kept.",
+ "examples": [],
+ "probes": [
+  {
+   "seq": 657,
+   "time": 1798006090.316,
+   "httpStatus": 404,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-unknown-method",
+    "jsonrpc": "2.0",
+    "method": "getwork",
+    "params": []
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -32601,
+     "message": "Method not found"
+    },
+    "id": "probe-unknown-method"
+   }
+  }
+ ]
+}

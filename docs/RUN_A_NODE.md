@@ -86,7 +86,7 @@ Do not clear it blindly. An alarm means something happened that should never hap
 
 ## Read the chain from your own programs
 
-Every answer is JSON. Large numbers travel as text, bytes as hex.
+Every answer is JSON. Large numbers travel as text, bytes as hex. Keep the connection open until the answer has come. A client that closes its sending side right after the request may get no answer to a long read.
 
 | Request | Answer |
 |---|---|

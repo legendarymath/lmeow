@@ -1,0 +1,175 @@
+{
+ "method": "validateaddress",
+ "chain": "dogecoin regtest",
+ "poolCalls": 3,
+ "probeCalls": 2,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. All are kept here. Probes are all kept.",
+ "examples": [
+  {
+   "seq": 2,
+   "time": 1798006010.571,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "validateaddress",
+    "params": [
+     "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK"
+    ]
+   },
+   "response": {
+    "result": {
+     "isvalid": true,
+     "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+     "scriptPubKey": "76a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac",
+     "ismine": true,
+     "iswatchonly": false,
+     "isscript": false,
+     "pubkey": "039bb50251c5cfdd3b60a1236fc2d8ec5275e1a8a610a82d3845158411ad4d864c",
+     "iscompressed": true,
+     "account": "pool",
+     "timestamp": 1798005996,
+     "hdkeypath": "m/0'/3'/1'",
+     "hdmasterkeyid": "67faea5c878e8726e0a5c4c35bea3ec6dd423525"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 57,
+   "time": 1798006031.32,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "validateaddress",
+    "params": [
+     "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK"
+    ]
+   },
+   "response": {
+    "result": {
+     "isvalid": true,
+     "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+     "scriptPubKey": "76a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac",
+     "ismine": true,
+     "iswatchonly": false,
+     "isscript": false,
+     "pubkey": "039bb50251c5cfdd3b60a1236fc2d8ec5275e1a8a610a82d3845158411ad4d864c",
+     "iscompressed": true,
+     "account": "pool",
+     "timestamp": 1798005996,
+     "hdkeypath": "m/0'/3'/1'",
+     "hdmasterkeyid": "67faea5c878e8726e0a5c4c35bea3ec6dd423525"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 552,
+   "time": 1798006083.431,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "validateaddress",
+    "params": [
+     "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK"
+    ]
+   },
+   "response": {
+    "result": {
+     "isvalid": true,
+     "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+     "scriptPubKey": "76a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac",
+     "ismine": true,
+     "iswatchonly": false,
+     "isscript": false,
+     "pubkey": "039bb50251c5cfdd3b60a1236fc2d8ec5275e1a8a610a82d3845158411ad4d864c",
+     "iscompressed": true,
+     "account": "pool",
+     "timestamp": 1798005996,
+     "hdkeypath": "m/0'/3'/1'",
+     "hdmasterkeyid": "67faea5c878e8726e0a5c4c35bea3ec6dd423525"
+    },
+    "error": null,
+    "id": 1219
+   }
+  }
+ ],
+ "probes": [
+  {
+   "seq": 641,
+   "time": 1798006090.292,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-validateaddress-miner",
+    "jsonrpc": "2.0",
+    "method": "validateaddress",
+    "params": [
+     "mnK8c7h14PB6yBKp4odEWvEaXxK8DwejTH"
+    ]
+   },
+   "response": {
+    "result": {
+     "isvalid": true,
+     "address": "mnK8c7h14PB6yBKp4odEWvEaXxK8DwejTH",
+     "scriptPubKey": "76a9144a8c7f196c4ad080c85c497183eb6915cde4a78788ac",
+     "ismine": true,
+     "iswatchonly": false,
+     "isscript": false,
+     "pubkey": "02a7db01f65b6968a72afb701ba8d446e54a4ff1c25fee45f7d3cc8d7231864c06",
+     "iscompressed": true,
+     "account": "m1",
+     "timestamp": 1798005996,
+     "hdkeypath": "m/0'/3'/2'",
+     "hdmasterkeyid": "67faea5c878e8726e0a5c4c35bea3ec6dd423525"
+    },
+    "error": null,
+    "id": "probe-validateaddress-miner"
+   }
+  },
+  {
+   "seq": 642,
+   "time": 1798006090.294,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-validateaddress-invalid",
+    "jsonrpc": "2.0",
+    "method": "validateaddress",
+    "params": [
+     "lmeow1notadogeaddress"
+    ]
+   },
+   "response": {
+    "result": {
+     "isvalid": false
+    },
+    "error": null,
+    "id": "probe-validateaddress-invalid"
+   }
+  }
+ ]
+}

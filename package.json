@@ -18,6 +18,7 @@
     "wallet": "node src/wallet/main.ts",
     "miner": "node src/miner/main.ts",
     "pool": "node src/pool/main.ts",
+    "bridge": "node src/auxrpc/main.ts",
     "explorer": "node src/monitor/main.ts",
     "localnet": "node scripts/localnet/start.ts",
     "pack-wallet": "node scripts/pack/pack.ts",

@@ -1,0 +1,891 @@
+{
+ "method": "gettransaction",
+ "chain": "dogecoin regtest",
+ "poolCalls": 18,
+ "probeCalls": 2,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. All are kept here. Probes are all kept.",
+ "examples": [
+  {
+   "seq": 44,
+   "time": 1798006014.874,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "2309e26905fda3be4028b076143ba560ad1a1d81db6c91008557dff021d55b22"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 20,
+     "generated": true,
+     "blockhash": "9a0aa02fe6aee0862540d51a49c0f89a969bd77468e06a8381a78e69f4979aaa",
+     "blockindex": 0,
+     "blocktime": 1798006010,
+     "txid": "2309e26905fda3be4028b076143ba560ad1a1d81db6c91008557dff021d55b22",
+     "walletconflicts": [],
+     "time": 1798006010,
+     "timereceived": 1798006010,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 500000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff04011f0101ffffffff0200203d88792d00001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 46,
+   "time": 1798006014.879,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "b77642de3c4f93bd1a5e795301fac1c6af0c57a9ffbb932bb0a886fdf63d2eee"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 19,
+     "generated": true,
+     "blockhash": "f80383bb376ab7825673467ead4002578142d84b81c6334809537b4282691e7a",
+     "blockindex": 0,
+     "blocktime": 1798006010,
+     "txid": "b77642de3c4f93bd1a5e795301fac1c6af0c57a9ffbb932bb0a886fdf63d2eee",
+     "walletconflicts": [],
+     "time": 1798006010,
+     "timereceived": 1798006010,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 500000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0401200101ffffffff0200203d88792d00001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 48,
+   "time": 1798006014.883,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "ba7ede963b20b4cff5e37d060f48c02a38e5744378af0a0d9b3c11ec6bfbe0c6"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 18,
+     "generated": true,
+     "blockhash": "33bb958c5bdaa9cc591239242967982853fae55079177ba6e950be20245bc219",
+     "blockindex": 0,
+     "blocktime": 1798006011,
+     "txid": "ba7ede963b20b4cff5e37d060f48c02a38e5744378af0a0d9b3c11ec6bfbe0c6",
+     "walletconflicts": [],
+     "time": 1798006011,
+     "timereceived": 1798006011,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 500000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0401210101ffffffff0200203d88792d00001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 50,
+   "time": 1798006014.888,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "ff039289ac6b5a3146271d5bedf35793508b583689c23ea4ba64ef6fd35be95c"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 3,
+     "generated": true,
+     "blockhash": "6487bb37b0d2a13442f743ddfe4996f198aafd1bf9fc7b5b6af53f88d7eaffc8",
+     "blockindex": 0,
+     "blocktime": 1798006014,
+     "txid": "ff039289ac6b5a3146271d5bedf35793508b583689c23ea4ba64ef6fd35be95c",
+     "walletconflicts": [],
+     "time": 1798006014,
+     "timereceived": 1798006014,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 500000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0401300101ffffffff0200203d88792d00001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 52,
+   "time": 1798006014.892,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "6715b9c5910187fc3bcbf4e02ba96f178e6d4789fceca754117c1a1501f21347"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 2,
+     "generated": true,
+     "blockhash": "7a50a8f33a6725f4c4f66c7c3bf9431ff4dfd4946854f41680bf4b4260e1e99b",
+     "blockindex": 0,
+     "blocktime": 1798006014,
+     "txid": "6715b9c5910187fc3bcbf4e02ba96f178e6d4789fceca754117c1a1501f21347",
+     "walletconflicts": [],
+     "time": 1798006014,
+     "timereceived": 1798006014,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 500000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0401310101ffffffff0200203d88792d00001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 54,
+   "time": 1798006014.895,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "27edcab1c068b97c1837775331d669dff9bd06b606328bc37b48c7c56239cb04"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 1,
+     "generated": true,
+     "blockhash": "cdd77880469e9668f9d6dd2dc183194b0d284540c5f00f2cec1fbe4d2a1b189f",
+     "blockindex": 0,
+     "blocktime": 1798006014,
+     "txid": "27edcab1c068b97c1837775331d669dff9bd06b606328bc37b48c7c56239cb04",
+     "walletconflicts": [],
+     "time": 1798006014,
+     "timereceived": 1798006014,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 500000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0401320101ffffffff0200203d88792d00001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 539,
+   "time": 1798006083.084,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "d736b84e83a0a2b407e26d77e7520e3e7d886e3c12fb5637eda6409c56e3ee1b"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 500000.0,
+     "confirmations": 240,
+     "generated": true,
+     "blockhash": "f01b9bde18b498195ea81720682d4d069fa827bdd97d7e1e4704403001258d20",
+     "blockindex": 0,
+     "blocktime": 1798006031,
+     "txid": "d736b84e83a0a2b407e26d77e7520e3e7d886e3c12fb5637eda6409c56e3ee1b",
+     "walletconflicts": [],
+     "time": 1798006031,
+     "timereceived": 1798006031,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "generate",
+       "amount": 500000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0401330101ffffffff0200203d88792d00001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 541,
+   "time": 1798006083.088,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "c64ba78b526f0c862fe0970650bd3a273f5cec405cc10e2dd9dbd50bd8a5574e"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 500000.0,
+     "confirmations": 239,
+     "generated": true,
+     "blockhash": "bb6638727387e2aeef6b71c6d2aab77cfc9276e8f078ce3821fb5fae1c00cf5a",
+     "blockindex": 0,
+     "blocktime": 1798006031,
+     "txid": "c64ba78b526f0c862fe0970650bd3a273f5cec405cc10e2dd9dbd50bd8a5574e",
+     "walletconflicts": [],
+     "time": 1798006031,
+     "timereceived": 1798006031,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "generate",
+       "amount": 500000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0401340101ffffffff0200203d88792d00001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 543,
+   "time": 1798006083.092,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "f1814f1a4e60135257c42f828303e5c4774bf61bec0ad561a19892b4ffc06525"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 500000.0,
+     "confirmations": 238,
+     "generated": true,
+     "blockhash": "8aa624eafa98bc769de907c036db362adf3d3ca9797753358531eb4b363ec6f3",
+     "blockindex": 0,
+     "blocktime": 1798006031,
+     "txid": "f1814f1a4e60135257c42f828303e5c4774bf61bec0ad561a19892b4ffc06525",
+     "walletconflicts": [],
+     "time": 1798006031,
+     "timereceived": 1798006031,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "generate",
+       "amount": 500000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0401350101ffffffff0200203d88792d00001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 545,
+   "time": 1798006083.096,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "3275f7a7c44ec2911f6e6892a7ee8a5e67e8fcfbc36721c81a2582495f664019"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 3,
+     "generated": true,
+     "blockhash": "497ae602805302d6bed29edda942aee416ab4dcd1fb3771374c65a3be91005c5",
+     "blockindex": 0,
+     "blocktime": 1798006082,
+     "txid": "3275f7a7c44ec2911f6e6892a7ee8a5e67e8fcfbc36721c81a2582495f664019",
+     "walletconflicts": [],
+     "time": 1798006082,
+     "timereceived": 1798006082,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 250000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff050220010101ffffffff0200901ec4bc1600001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 547,
+   "time": 1798006083.099,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "7c7a19c16c7bd6fbe99e162d52f70d7713aa0b163ce2f1375add596831d04a1c"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 2,
+     "generated": true,
+     "blockhash": "1526809145786d30b10dc890f5b858151026cba6b0e38696543af6e461be4381",
+     "blockindex": 0,
+     "blocktime": 1798006082,
+     "txid": "7c7a19c16c7bd6fbe99e162d52f70d7713aa0b163ce2f1375add596831d04a1c",
+     "walletconflicts": [],
+     "time": 1798006082,
+     "timereceived": 1798006082,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 250000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff050221010101ffffffff0200901ec4bc1600001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 549,
+   "time": 1798006083.103,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "e00c7b3f223e4ec5866eef4b20407d62feb028136e53e4c775748f95edc74884"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 1,
+     "generated": true,
+     "blockhash": "668bc77915c485792d20da9291cc428ea2b9ec1a140c262278f1970505ceea0a",
+     "blockindex": 0,
+     "blocktime": 1798006082,
+     "txid": "e00c7b3f223e4ec5866eef4b20407d62feb028136e53e4c775748f95edc74884",
+     "walletconflicts": [],
+     "time": 1798006082,
+     "timereceived": 1798006082,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 250000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff050222010101ffffffff0200901ec4bc1600001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 614,
+   "time": 1798006089.903,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "a81f311bba13adf4de80be98e84defb993997c5c5b5039e42fae0dac0c742e96"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 30,
+     "generated": true,
+     "blockhash": "ea7dc085619e173b006d04833337cdd22c8cc685a292731a066264cae0ac8f24",
+     "blockindex": 0,
+     "blocktime": 1798006083,
+     "txid": "a81f311bba13adf4de80be98e84defb993997c5c5b5039e42fae0dac0c742e96",
+     "walletconflicts": [],
+     "time": 1798006083,
+     "timereceived": 1798006083,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 250000.0026,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff050223010101ffffffff02a08722c4bc1600001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9edbe0a7ca203f6529114ccd2e28aa195af8e809b1cc88905deaddd970a9e9547a500000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 616,
+   "time": 1798006089.907,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "f0e6a1f1f6f950193d6a832b6e45a9688a141f734ff0f2576b300ee34ed75496"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 29,
+     "generated": true,
+     "blockhash": "fb8f83f719c7b20934777feca869e2f41b0900341864a035097d5a33333c33f1",
+     "blockindex": 0,
+     "blocktime": 1798006083,
+     "txid": "f0e6a1f1f6f950193d6a832b6e45a9688a141f734ff0f2576b300ee34ed75496",
+     "walletconflicts": [],
+     "time": 1798006083,
+     "timereceived": 1798006083,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 250000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff050224010101ffffffff0200901ec4bc1600001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 618,
+   "time": 1798006089.911,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "c2dc62d8821550eaf194469236c08ad8b1e4781d6710ad062f73674261430fd7"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 28,
+     "generated": true,
+     "blockhash": "91f14b84a878d79690f7b2bac20257b9066da58e41e712f1c785b561b8a21317",
+     "blockindex": 0,
+     "blocktime": 1798006083,
+     "txid": "c2dc62d8821550eaf194469236c08ad8b1e4781d6710ad062f73674261430fd7",
+     "walletconflicts": [],
+     "time": 1798006083,
+     "timereceived": 1798006083,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 250000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff050225010101ffffffff0200901ec4bc1600001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 620,
+   "time": 1798006089.915,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "3958552c5ec0ac92ee1f720aa70030afdf8f96df49cd3d234165359ab7866460"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 3,
+     "generated": true,
+     "blockhash": "8e8f273d2e557e87351923a9df0ba3f77ce8c73ee61a327524cf637006935dfd",
+     "blockindex": 0,
+     "blocktime": 1798006089,
+     "txid": "3958552c5ec0ac92ee1f720aa70030afdf8f96df49cd3d234165359ab7866460",
+     "walletconflicts": [],
+     "time": 1798006089,
+     "timereceived": 1798006089,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 125000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff05023e010101ffffffff0200480f625e0b00001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 622,
+   "time": 1798006089.919,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "e4e900a345574d3766ce8b62e34659b8a132af1263763601b9381221069988da"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 2,
+     "generated": true,
+     "blockhash": "e2291de7c895027e1ff823a717cae081738a48d597d01b657a9e00efebcdd531",
+     "blockindex": 0,
+     "blocktime": 1798006089,
+     "txid": "e4e900a345574d3766ce8b62e34659b8a132af1263763601b9381221069988da",
+     "walletconflicts": [],
+     "time": 1798006089,
+     "timereceived": 1798006089,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 125000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff05023f010101ffffffff0200480f625e0b00001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 624,
+   "time": 1798006089.922,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "c6b5d119b96dc05967f629633eee469e4312cc109c1a9f218f72401f267fbf53"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 1,
+     "generated": true,
+     "blockhash": "45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd",
+     "blockindex": 0,
+     "blocktime": 1798006089,
+     "txid": "c6b5d119b96dc05967f629633eee469e4312cc109c1a9f218f72401f267fbf53",
+     "walletconflicts": [],
+     "time": 1798006089,
+     "timereceived": 1798006089,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 125000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff050240010101ffffffff0200480f625e0b00001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": 1219
+   }
+  }
+ ],
+ "probes": [
+  {
+   "seq": 654,
+   "time": 1798006090.312,
+   "httpStatus": 500,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-gettransaction-unknown",
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "0000000000000000000000000000000000000000000000000000000000000000"
+    ]
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -5,
+     "message": "Invalid or non-wallet transaction id"
+    },
+    "id": "probe-gettransaction-unknown"
+   }
+  },
+  {
+   "seq": 656,
+   "time": 1798006090.315,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-gettransaction-not-mine",
+    "jsonrpc": "2.0",
+    "method": "gettransaction",
+    "params": [
+     "e00c7b3f223e4ec5866eef4b20407d62feb028136e53e4c775748f95edc74884"
+    ]
+   },
+   "response": {
+    "result": {
+     "amount": 0.0,
+     "confirmations": 31,
+     "generated": true,
+     "blockhash": "668bc77915c485792d20da9291cc428ea2b9ec1a140c262278f1970505ceea0a",
+     "blockindex": 0,
+     "blocktime": 1798006082,
+     "txid": "e00c7b3f223e4ec5866eef4b20407d62feb028136e53e4c775748f95edc74884",
+     "walletconflicts": [],
+     "time": 1798006082,
+     "timereceived": 1798006082,
+     "bip125-replaceable": "no",
+     "details": [
+      {
+       "account": "pool",
+       "address": "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK",
+       "category": "immature",
+       "amount": 250000.0,
+       "label": "pool",
+       "vout": 0
+      }
+     ],
+     "hex": "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff050222010101ffffffff0200901ec4bc1600001976a9146da48527675cd9fd52b9d02d42857ad10d9c0ce788ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf900000000"
+    },
+    "error": null,
+    "id": "probe-gettransaction-not-mine"
+   }
+  }
+ ]
+}

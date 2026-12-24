@@ -1,0 +1,46 @@
+{
+ "method": "getblockheader",
+ "chain": "dogecoin regtest",
+ "poolCalls": 0,
+ "probeCalls": 1,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. All are kept here. Probes are all kept.",
+ "examples": [],
+ "probes": [
+  {
+   "seq": 640,
+   "time": 1798006090.29,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-getblockheader",
+    "jsonrpc": "2.0",
+    "method": "getblockheader",
+    "params": [
+     "45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd"
+    ]
+   },
+   "response": {
+    "result": {
+     "hash": "45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd",
+     "confirmations": 1,
+     "height": 320,
+     "version": 6422788,
+     "versionHex": "00620104",
+     "merkleroot": "c6b5d119b96dc05967f629633eee469e4312cc109c1a9f218f72401f267fbf53",
+     "time": 1798006089,
+     "mediantime": 1798006088,
+     "nonce": 0,
+     "bits": "207fffff",
+     "difficulty": 4.656542373906925e-10,
+     "chainwork": "0000000000000000000000000000000000000000000000000000000000000282",
+     "previousblockhash": "e2291de7c895027e1ff823a717cae081738a48d597d01b657a9e00efebcdd531"
+    },
+    "error": null,
+    "id": "probe-getblockheader"
+   }
+  }
+ ]
+}

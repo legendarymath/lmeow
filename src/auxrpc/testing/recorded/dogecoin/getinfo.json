@@ -1,0 +1,45 @@
+{
+ "method": "getinfo",
+ "chain": "dogecoin regtest",
+ "poolCalls": 0,
+ "probeCalls": 1,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. All are kept here. Probes are all kept.",
+ "examples": [],
+ "probes": [
+  {
+   "seq": 648,
+   "time": 1798006090.304,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json"
+   },
+   "request": {
+    "id": "probe-getinfo",
+    "jsonrpc": "2.0",
+    "method": "getinfo",
+    "params": null
+   },
+   "response": {
+    "result": {
+     "version": 1140900,
+     "protocolversion": 70015,
+     "walletversion": 130000,
+     "balance": 102249999.9948,
+     "blocks": 320,
+     "timeoffset": 0,
+     "connections": 1,
+     "proxy": "",
+     "difficulty": 4.656542373906925e-10,
+     "testnet": false,
+     "keypoololdest": 1798005996,
+     "keypoolsize": 100,
+     "paytxfee": 0.01,
+     "relayfee": 0.001,
+     "errors": ""
+    },
+    "error": null,
+    "id": "probe-getinfo"
+   }
+  }
+ ]
+}

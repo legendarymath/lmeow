@@ -1,0 +1,29 @@
+{
+ "method": "getbestblockhash",
+ "chain": "dogecoin regtest",
+ "poolCalls": 0,
+ "probeCalls": 1,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. All are kept here. Probes are all kept.",
+ "examples": [],
+ "probes": [
+  {
+   "seq": 645,
+   "time": 1798006090.3,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json"
+   },
+   "request": {
+    "id": "probe-getbestblockhash",
+    "jsonrpc": "2.0",
+    "method": "getbestblockhash",
+    "params": null
+   },
+   "response": {
+    "result": "45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd",
+    "error": null,
+    "id": "probe-getbestblockhash"
+   }
+  }
+ ]
+}

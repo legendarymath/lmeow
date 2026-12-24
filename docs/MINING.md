@@ -65,7 +65,7 @@ Mining alone works the same way. Run your own node and your own pool, and point 
 
 ## Merged mining
 
-Since block 1380 a pool can mine LMEOW together with Litecoin or another Scrypt coin, with the same work. The proof has Dogecoin's format. The public pool mines LMEOW alone for now. The program that connects a merged mining pool to an LMEOW node is not published yet.
+Since block 1380 a pool can mine LMEOW together with Litecoin or another Scrypt coin, with the same work. The proof has Dogecoin's format. The public pool mines LMEOW alone for now. The program that connects a merged mining pool to an LMEOW node is the pool bridge in [`src/auxrpc`](../src/auxrpc). It answers the calls a pool already makes to Dogecoin, and it pays your miners from its own key. It is new. It is tested, and no outside pool has run it yet, so start with a small balance on its key. Read [its guide](../src/auxrpc/README.md) first.
 
 If you run your own pool or miner software, these are the facts:
 

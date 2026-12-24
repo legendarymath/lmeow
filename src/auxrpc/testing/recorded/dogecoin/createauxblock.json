@@ -1,0 +1,324 @@
+{
+ "method": "createauxblock",
+ "chain": "dogecoin regtest",
+ "poolCalls": 290,
+ "probeCalls": 6,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. Only the first 3 and last 2 are kept here. Probes are all kept.",
+ "examples": [
+  {
+   "seq": 3,
+   "time": 1798006010.577,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "createauxblock",
+    "params": [
+     "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK"
+    ]
+   },
+   "response": {
+    "result": {
+     "hash": "9a0aa02fe6aee0862540d51a49c0f89a969bd77468e06a8381a78e69f4979aaa",
+     "chainid": 98,
+     "previousblockhash": "7c71cbc589715c51fb93e51accd38337d2f5af267281e4bcd47e9d0a3dd04ac1",
+     "coinbasevalue": 50000000000000,
+     "bits": "207fffff",
+     "height": 31,
+     "target": "0000000000000000000000000000000000000000000000000000000000ffff7f"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 5,
+   "time": 1798006010.791,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "createauxblock",
+    "params": [
+     "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK"
+    ]
+   },
+   "response": {
+    "result": {
+     "hash": "f80383bb376ab7825673467ead4002578142d84b81c6334809537b4282691e7a",
+     "chainid": 98,
+     "previousblockhash": "9a0aa02fe6aee0862540d51a49c0f89a969bd77468e06a8381a78e69f4979aaa",
+     "coinbasevalue": 50000000000000,
+     "bits": "207fffff",
+     "height": 32,
+     "target": "0000000000000000000000000000000000000000000000000000000000ffff7f"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 7,
+   "time": 1798006011.006,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "createauxblock",
+    "params": [
+     "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK"
+    ]
+   },
+   "response": {
+    "result": {
+     "hash": "33bb958c5bdaa9cc591239242967982853fae55079177ba6e950be20245bc219",
+     "chainid": 98,
+     "previousblockhash": "f80383bb376ab7825673467ead4002578142d84b81c6334809537b4282691e7a",
+     "coinbasevalue": 50000000000000,
+     "bits": "207fffff",
+     "height": 33,
+     "target": "0000000000000000000000000000000000000000000000000000000000ffff7f"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 609,
+   "time": 1798006089.472,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "createauxblock",
+    "params": [
+     "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK"
+    ]
+   },
+   "response": {
+    "result": {
+     "hash": "e2291de7c895027e1ff823a717cae081738a48d597d01b657a9e00efebcdd531",
+     "chainid": 98,
+     "previousblockhash": "8e8f273d2e557e87351923a9df0ba3f77ce8c73ee61a327524cf637006935dfd",
+     "coinbasevalue": 12500000000000,
+     "bits": "207fffff",
+     "height": 319,
+     "target": "0000000000000000000000000000000000000000000000000000000000ffff7f"
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 611,
+   "time": 1798006089.687,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "createauxblock",
+    "params": [
+     "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK"
+    ]
+   },
+   "response": {
+    "result": {
+     "hash": "45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd",
+     "chainid": 98,
+     "previousblockhash": "e2291de7c895027e1ff823a717cae081738a48d597d01b657a9e00efebcdd531",
+     "coinbasevalue": 12500000000000,
+     "bits": "207fffff",
+     "height": 320,
+     "target": "0000000000000000000000000000000000000000000000000000000000ffff7f"
+    },
+    "error": null,
+    "id": 1219
+   }
+  }
+ ],
+ "probes": [
+  {
+   "seq": 626,
+   "time": 1798006090.262,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-createauxblock-again-1",
+    "jsonrpc": "2.0",
+    "method": "createauxblock",
+    "params": [
+     "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK"
+    ]
+   },
+   "response": {
+    "result": {
+     "hash": "f4f3920ee2406fbe6dfb744cffdbdb4c31ef1e2cd7cc2b92deebe4724cc101f8",
+     "chainid": 98,
+     "previousblockhash": "45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd",
+     "coinbasevalue": 12500000260000,
+     "bits": "207fffff",
+     "height": 321,
+     "target": "0000000000000000000000000000000000000000000000000000000000ffff7f"
+    },
+    "error": null,
+    "id": "probe-createauxblock-again-1"
+   }
+  },
+  {
+   "seq": 627,
+   "time": 1798006090.265,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-createauxblock-again-2",
+    "jsonrpc": "2.0",
+    "method": "createauxblock",
+    "params": [
+     "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK"
+    ]
+   },
+   "response": {
+    "result": {
+     "hash": "f4f3920ee2406fbe6dfb744cffdbdb4c31ef1e2cd7cc2b92deebe4724cc101f8",
+     "chainid": 98,
+     "previousblockhash": "45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd",
+     "coinbasevalue": 12500000260000,
+     "bits": "207fffff",
+     "height": 321,
+     "target": "0000000000000000000000000000000000000000000000000000000000ffff7f"
+    },
+    "error": null,
+    "id": "probe-createauxblock-again-2"
+   }
+  },
+  {
+   "seq": 628,
+   "time": 1798006090.267,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-createauxblock-other-address",
+    "jsonrpc": "2.0",
+    "method": "createauxblock",
+    "params": [
+     "mnK8c7h14PB6yBKp4odEWvEaXxK8DwejTH"
+    ]
+   },
+   "response": {
+    "result": {
+     "hash": "08044b072759619eed70bd2827f0d126fc32835450fabf1445aa339bd94c88ec",
+     "chainid": 98,
+     "previousblockhash": "45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd",
+     "coinbasevalue": 12500000260000,
+     "bits": "207fffff",
+     "height": 321,
+     "target": "0000000000000000000000000000000000000000000000000000000000ffff7f"
+    },
+    "error": null,
+    "id": "probe-createauxblock-other-address"
+   }
+  },
+  {
+   "seq": 629,
+   "time": 1798006090.269,
+   "httpStatus": 500,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-createauxblock-bad-address",
+    "jsonrpc": "2.0",
+    "method": "createauxblock",
+    "params": [
+     "lmeow1notadogeaddress"
+    ]
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -8,
+     "message": "Invalid coinbase payout address"
+    },
+    "id": "probe-createauxblock-bad-address"
+   }
+  },
+  {
+   "seq": 630,
+   "time": 1798006090.27,
+   "httpStatus": 500,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-createauxblock-no-params",
+    "jsonrpc": "2.0",
+    "method": "createauxblock",
+    "params": []
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -1,
+     "message": "createauxblock <address>\n\ncreate a new block and return information required to merge-mine it.\n\nArguments:\n1. address      (string, required) specify coinbase transaction payout address\n\nResult:\n{\n  \"hash\"               (string) hash of the created block\n  \"chainid\"            (numeric) chain ID for this block\n  \"previousblockhash\"  (string) hash of the previous block\n  \"coinbasevalue\"      (numeric) value of the block's coinbase\n  \"bits\"               (string) compressed target of the block\n  \"height\"             (numeric) height of the block\n  \"target\"             (string) target in reversed byte order\n}\n\nExamples:\n> dogecoin-cli createauxblock \"address\"\n> curl --user myusername --data-binary '{\"jsonrpc\": \"1.0\", \"id\":\"curltest\", \"method\": \"createauxblock\", \"params\": [\"address\"] }' -H 'content-type: text/plain;' http://127.0.0.1:22555/\n"
+    },
+    "id": "probe-createauxblock-no-params"
+   }
+  },
+  {
+   "seq": 660,
+   "time": 1798006090.323,
+   "httpStatus": 500,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-createauxblock-after-getauxblock",
+    "jsonrpc": "2.0",
+    "method": "createauxblock",
+    "params": [
+     "mqWh32Gm6wkZimQgtE4rPAgbC7arUu6vvK"
+    ]
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -1,
+     "message": "invalid difficulty bits in block"
+    },
+    "id": "probe-createauxblock-after-getauxblock"
+   }
+  }
+ ]
+}

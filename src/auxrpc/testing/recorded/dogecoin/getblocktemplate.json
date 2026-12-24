@@ -1,0 +1,76 @@
+{
+ "method": "getblocktemplate",
+ "chain": "dogecoin regtest",
+ "poolCalls": 0,
+ "probeCalls": 1,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. All are kept here. Probes are all kept.",
+ "examples": [],
+ "probes": [
+  {
+   "seq": 637,
+   "time": 1798006090.282,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-getblocktemplate-health-check",
+    "jsonrpc": "2.0",
+    "method": "getblocktemplate",
+    "params": [
+     {
+      "rules": [
+       "mweb",
+       "segwit"
+      ]
+     }
+    ]
+   },
+   "response": {
+    "result": {
+     "capabilities": [
+      "proposal"
+     ],
+     "version": 6422532,
+     "rules": [],
+     "vbavailable": {},
+     "vbrequired": 0,
+     "previousblockhash": "45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd",
+     "transactions": [
+      {
+       "data": "01000000019da535b9271b9dde1017d2e414b560752ecc102283186d73c198797c81d0269f010000006a47304402205698dc2371d99b7ce961c7aa153e64f86128949238fae91b4c21ac4789c18cf40220603879ef79a3208a10f1b4c73a01d14f1f9b5e44f3045b2b443bdfe07b85abac012102056ea4dea4a3311da155d6fa4c67b7dac6226e8c20860c6b48b734fe6f8048bcfeffffff03804cadef220000001976a9144a8c7f196c4ad080c85c497183eb6915cde4a78788ac408f6e77021600001976a91420dd32dacc7e919696cdd6768f55a1767ee1501688ac40bca6363a0000001976a9148ccfd14840d0ddbaafef700632308c793cad441888ac40010000",
+       "txid": "57e86bb4161764f4cbf4149637017000ea6322c130744a7ddc68337410bf91b6",
+       "hash": "57e86bb4161764f4cbf4149637017000ea6322c130744a7ddc68337410bf91b6",
+       "depends": [],
+       "fee": 260000,
+       "sigops": 3,
+       "weight": 1036
+      }
+     ],
+     "coinbaseaux": {
+      "flags": ""
+     },
+     "coinbasevalue": 12500000260000,
+     "longpollid": "45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd326",
+     "target": "7fffff0000000000000000000000000000000000000000000000000000000000",
+     "mintime": 1798006089,
+     "mutable": [
+      "time",
+      "transactions",
+      "prevblock"
+     ],
+     "noncerange": "00000000ffffffff",
+     "sigoplimit": 20000,
+     "sizelimit": 1000000,
+     "curtime": 1798006090,
+     "bits": "207fffff",
+     "height": 321,
+     "default_witness_commitment": "6a24aa21a9edb8efdd2cb09a9b93d9d57e83ed49bf8a86503d032805eace291254f73c0e6839"
+    },
+    "error": null,
+    "id": "probe-getblocktemplate-health-check"
+   }
+  }
+ ]
+}

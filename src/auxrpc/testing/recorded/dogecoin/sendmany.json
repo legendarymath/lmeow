@@ -1,0 +1,176 @@
+{
+ "method": "sendmany",
+ "chain": "dogecoin regtest",
+ "poolCalls": 3,
+ "probeCalls": 3,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. All are kept here. Probes are all kept.",
+ "examples": [
+  {
+   "seq": 55,
+   "time": 1798006014.896,
+   "httpStatus": 500,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "sendmany",
+    "params": [
+     "",
+     {
+      "mnK8c7h14PB6yBKp4odEWvEaXxK8DwejTH": 1500.5,
+      "mtMVrKjwnEDW4bY3eGfbB9go8fwoDhYeVV": 2500.25
+     }
+    ]
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -6,
+     "message": "Account has insufficient funds"
+    },
+    "id": 1219
+   }
+  },
+  {
+   "seq": 550,
+   "time": 1798006083.105,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "sendmany",
+    "params": [
+     "",
+     {
+      "mnK8c7h14PB6yBKp4odEWvEaXxK8DwejTH": 1500.5,
+      "mtMVrKjwnEDW4bY3eGfbB9go8fwoDhYeVV": 2500.25
+     }
+    ]
+   },
+   "response": {
+    "result": "9f26d0817c7998c1736d18832210cc2e7560b514e4d21710de9d1b27b935a59d",
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 625,
+   "time": 1798006089.924,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "sendmany",
+    "params": [
+     "",
+     {
+      "mnK8c7h14PB6yBKp4odEWvEaXxK8DwejTH": 1500.5,
+      "mtMVrKjwnEDW4bY3eGfbB9go8fwoDhYeVV": 2500.25
+     }
+    ]
+   },
+   "response": {
+    "result": "57e86bb4161764f4cbf4149637017000ea6322c130744a7ddc68337410bf91b6",
+    "error": null,
+    "id": 1219
+   }
+  }
+ ],
+ "probes": [
+  {
+   "seq": 650,
+   "time": 1798006090.307,
+   "httpStatus": 500,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-sendmany-nine-decimals",
+    "jsonrpc": "2.0",
+    "method": "sendmany",
+    "params": [
+     "",
+     {
+      "mnK8c7h14PB6yBKp4odEWvEaXxK8DwejTH": 1.123456789
+     }
+    ]
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -3,
+     "message": "Invalid amount"
+    },
+    "id": "probe-sendmany-nine-decimals"
+   }
+  },
+  {
+   "seq": 651,
+   "time": 1798006090.309,
+   "httpStatus": 500,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-sendmany-too-much",
+    "jsonrpc": "2.0",
+    "method": "sendmany",
+    "params": [
+     "",
+     {
+      "mnK8c7h14PB6yBKp4odEWvEaXxK8DwejTH": 900000000000
+     }
+    ]
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -3,
+     "message": "Invalid amount"
+    },
+    "id": "probe-sendmany-too-much"
+   }
+  },
+  {
+   "seq": 652,
+   "time": 1798006090.31,
+   "httpStatus": 500,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-sendmany-bad-address",
+    "jsonrpc": "2.0",
+    "method": "sendmany",
+    "params": [
+     "",
+     {
+      "lmeow1notadogeaddress": 1
+     }
+    ]
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -5,
+     "message": "Invalid Dogecoin address: lmeow1notadogeaddress"
+    },
+    "id": "probe-sendmany-bad-address"
+   }
+  }
+ ]
+}

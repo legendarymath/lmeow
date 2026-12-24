@@ -1,0 +1,29 @@
+{
+ "method": "getbalance",
+ "chain": "dogecoin regtest",
+ "poolCalls": 0,
+ "probeCalls": 1,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. All are kept here. Probes are all kept.",
+ "examples": [],
+ "probes": [
+  {
+   "seq": 643,
+   "time": 1798006090.296,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json"
+   },
+   "request": {
+    "id": "probe-getbalance",
+    "jsonrpc": "2.0",
+    "method": "getbalance",
+    "params": null
+   },
+   "response": {
+    "result": 102249999.9948,
+    "error": null,
+    "id": "probe-getbalance"
+   }
+  }
+ ]
+}

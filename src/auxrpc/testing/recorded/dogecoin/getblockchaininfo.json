@@ -1,0 +1,217 @@
+{
+ "method": "getblockchaininfo",
+ "chain": "dogecoin regtest",
+ "poolCalls": 3,
+ "probeCalls": 0,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. All are kept here. Probes are all kept.",
+ "examples": [
+  {
+   "seq": 1,
+   "time": 1798006010.569,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "getblockchaininfo",
+    "params": null
+   },
+   "response": {
+    "result": {
+     "chain": "regtest",
+     "blocks": 30,
+     "headers": 30,
+     "bestblockhash": "7c71cbc589715c51fb93e51accd38337d2f5af267281e4bcd47e9d0a3dd04ac1",
+     "difficulty": 4.656542373906925e-10,
+     "mediantime": 1798006006,
+     "verificationprogress": 1,
+     "initialblockdownload": false,
+     "chainwork": "000000000000000000000000000000000000000000000000000000000000003e",
+     "size_on_disk": 8496,
+     "pruned": false,
+     "softforks": [
+      {
+       "id": "bip34",
+       "version": 2,
+       "reject": {
+        "status": false
+       }
+      },
+      {
+       "id": "bip66",
+       "version": 3,
+       "reject": {
+        "status": false
+       }
+      },
+      {
+       "id": "bip65",
+       "version": 4,
+       "reject": {
+        "status": false
+       }
+      }
+     ],
+     "bip9_softforks": {
+      "csv": {
+       "status": "defined",
+       "startTime": 0,
+       "timeout": 999999999999,
+       "since": 0
+      },
+      "segwit": {
+       "status": "defined",
+       "startTime": 0,
+       "timeout": 999999999999,
+       "since": 0
+      }
+     },
+     "warnings": ""
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 56,
+   "time": 1798006031.317,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "getblockchaininfo",
+    "params": null
+   },
+   "response": {
+    "result": {
+     "chain": "regtest",
+     "blocks": 50,
+     "headers": 50,
+     "bestblockhash": "cdd77880469e9668f9d6dd2dc183194b0d284540c5f00f2cec1fbe4d2a1b189f",
+     "difficulty": 4.656542373906925e-10,
+     "mediantime": 1798006013,
+     "verificationprogress": 1,
+     "initialblockdownload": false,
+     "chainwork": "0000000000000000000000000000000000000000000000000000000000000066",
+     "size_on_disk": 20976,
+     "pruned": false,
+     "softforks": [
+      {
+       "id": "bip34",
+       "version": 2,
+       "reject": {
+        "status": false
+       }
+      },
+      {
+       "id": "bip66",
+       "version": 3,
+       "reject": {
+        "status": false
+       }
+      },
+      {
+       "id": "bip65",
+       "version": 4,
+       "reject": {
+        "status": false
+       }
+      }
+     ],
+     "bip9_softforks": {
+      "csv": {
+       "status": "defined",
+       "startTime": 0,
+       "timeout": 999999999999,
+       "since": 0
+      },
+      "segwit": {
+       "status": "defined",
+       "startTime": 0,
+       "timeout": 999999999999,
+       "since": 0
+      }
+     },
+     "warnings": ""
+    },
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 551,
+   "time": 1798006083.429,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "getblockchaininfo",
+    "params": null
+   },
+   "response": {
+    "result": {
+     "chain": "regtest",
+     "blocks": 290,
+     "headers": 290,
+     "bestblockhash": "668bc77915c485792d20da9291cc428ea2b9ec1a140c262278f1970505ceea0a",
+     "difficulty": 4.656542373906925e-10,
+     "mediantime": 1798006081,
+     "verificationprogress": 1,
+     "initialblockdownload": false,
+     "chainwork": "0000000000000000000000000000000000000000000000000000000000000246",
+     "size_on_disk": 170899,
+     "pruned": false,
+     "softforks": [
+      {
+       "id": "bip34",
+       "version": 2,
+       "reject": {
+        "status": false
+       }
+      },
+      {
+       "id": "bip66",
+       "version": 3,
+       "reject": {
+        "status": false
+       }
+      },
+      {
+       "id": "bip65",
+       "version": 4,
+       "reject": {
+        "status": false
+       }
+      }
+     ],
+     "bip9_softforks": {
+      "csv": {
+       "status": "defined",
+       "startTime": 0,
+       "timeout": 999999999999,
+       "since": 0
+      },
+      "segwit": {
+       "status": "defined",
+       "startTime": 0,
+       "timeout": 999999999999,
+       "since": 0
+      }
+     },
+     "warnings": ""
+    },
+    "error": null,
+    "id": 1219
+   }
+  }
+ ],
+ "probes": []
+}

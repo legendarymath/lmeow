@@ -1,0 +1,278 @@
+{
+ "method": "submitauxblock",
+ "chain": "dogecoin regtest",
+ "poolCalls": 290,
+ "probeCalls": 6,
+ "note": "poolCalls counts every call with id 1219, the Go pool's id. Only the first 3 and last 2 are kept here. Probes are all kept.",
+ "examples": [
+  {
+   "seq": 4,
+   "time": 1798006010.579,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "submitauxblock",
+    "params": [
+     "9a0aa02fe6aee0862540d51a49c0f89a969bd77468e06a8381a78e69f4979aaa",
+     "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4b02c30107d2c27b000000013f6c6d656f772d72656865617273616cfabe6d6d9a0aa02fe6aee0862540d51a49c0f89a969bd77468e06a8381a78e69f4979aaa01000000000000000000263200000000020000000000000000266a24aa21a9ed640c35c68a3d92b03a7f086b5ce92a4bc96017119caf7ce91cca00b5931fbb4940be4025000000001600148c206db6b4a4defc529f3d92499fbf0df9be8c83000000004adfa9ab65ed48054c348708521283ed9fe078fa0c81533c57aba549295f9256011e62eb4a6e37ba7798e2387b21adf0d9df7b8e299c654ce1f09b91ac96e398ef000000000000000000000000208358d1519955b21b68b0050d7b542afefeb551a91d9c7379071964b508dc22b19a5718d5ed60df6976b9d22cd37319935c8fa2645302a37ae70a7ce13b98b1a23c652b6bffff7f2000000000"
+    ]
+   },
+   "response": {
+    "result": true,
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 6,
+   "time": 1798006010.794,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "submitauxblock",
+    "params": [
+     "f80383bb376ab7825673467ead4002578142d84b81c6334809537b4282691e7a",
+     "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4b02c40107d2c27b000000013f6c6d656f772d72656865617273616cfabe6d6df80383bb376ab7825673467ead4002578142d84b81c6334809537b4282691e7a01000000000000000000263200000000020000000000000000266a24aa21a9edd7e0b6810bf4096bf5aae508c92d6fd09724a68ea48ecf1731f9d730fe4e7b1340be4025000000001600148c206db6b4a4defc529f3d92499fbf0df9be8c83000000005f9659ab60f6eb8dc004581deae3d1328b9989254bfaa837fc9ff678a35119dc01d8201d13602d3ad3c11341e2b873ed46594724bac9b3d833afad57c41ae2432b00000000000000000000000020d8f63b84fd0230d1f276c63df28a666a29cd825e6b0bfed3641f8d25375f4dde0417d48c5fb1f6db49078bc9e0810a7187b27c2626122d56c71f01a49ee97ad43d652b6bffff7f2000000000"
+    ]
+   },
+   "response": {
+    "result": true,
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 8,
+   "time": 1798006011.01,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "submitauxblock",
+    "params": [
+     "33bb958c5bdaa9cc591239242967982853fae55079177ba6e950be20245bc219",
+     "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4b02c50107d2c27b000000013f6c6d656f772d72656865617273616cfabe6d6d33bb958c5bdaa9cc591239242967982853fae55079177ba6e950be20245bc21901000000000000000000263200000000020000000000000000266a24aa21a9ede2b5d4a70d3e14014bd219fa5c947210116b6face8c73076f984ab1b634472c140be4025000000001600148c206db6b4a4defc529f3d92499fbf0df9be8c830000000027f32e784d5cedf40434f36759032107b18094b72fd3b35a37b3d2f2ed34d7dc016c2e89f293c7336123a0a112d43419ddd913c531af5f492b9004532388f978db00000000000000000000000020be97a329ad83362d040c289ed975c5d5284c04e18710cc6d7b9ebe18a421c4b4c85ead9347c40d171f3fb74ad1aff490c777cfaab30715244d32fcc23aab61813d652b6bffff7f2000000000"
+    ]
+   },
+   "response": {
+    "result": true,
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 610,
+   "time": 1798006089.474,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "submitauxblock",
+    "params": [
+     "e2291de7c895027e1ff823a717cae081738a48d597d01b657a9e00efebcdd531",
+     "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4b02e30226160a0f000000013f6c6d656f772d72656865617273616cfabe6d6de2291de7c895027e1ff823a717cae081738a48d597d01b657a9e00efebcdd53101000000000000000000263200000000020000000000000000266a24aa21a9edb3ca313046ccc7f451a5887a13c80b632dbed97ff8e75507e3bc14b3e8f6fde3205fa012000000001600148c206db6b4a4defc529f3d92499fbf0df9be8c8300000000112eec3edab24942eb42c110ec28b1a8b2587830127a676d0b898b531125e6830158152247e5e2419bb73252b84a19d34871595e1ddcad09b52578ec840967dfb3000000000000000000000000203c2b3160c6eb0b0676e7f79a8bb6676f631d8e5bb968fef173056b08737f8c7d49e7693a0fcc2b06b4dc555a8206d6ef43c6655e952515683524c25f457bd2776c652b6bffff7f2000000000"
+    ]
+   },
+   "response": {
+    "result": true,
+    "error": null,
+    "id": 1219
+   }
+  },
+  {
+   "seq": 612,
+   "time": 1798006089.689,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": 1219,
+    "jsonrpc": "2.0",
+    "method": "submitauxblock",
+    "params": [
+     "45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd",
+     "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4b02e40226160a0f000000013f6c6d656f772d72656865617273616cfabe6d6d45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd01000000000000000000263200000000020000000000000000266a24aa21a9edaba853845ca69ecf839edcc97c4f9f4d34538c0745bc31b631e860e17e757609205fa012000000001600148c206db6b4a4defc529f3d92499fbf0df9be8c83000000006d17862fa7a4daaf024496d68206ef34de2eb2dd6519ca9e97cc70fc998a177b013683c71daeefdc7c6ccabf4530c0c39e5bbd0a30e89cf7ca637e06bfbdce01cc000000000000000000000000206c3a0bd49f453471148cc35bec2ce17ae42cc1a001a5f4cae57b8dc2a07f29f2509629763555b09058a21fb0bbac7e106e5af7f14122f9f7d8e3598b3b52d6fe6d652b6bffff7f2000000000"
+    ]
+   },
+   "response": {
+    "result": true,
+    "error": null,
+    "id": 1219
+   }
+  }
+ ],
+ "probes": [
+  {
+   "seq": 631,
+   "time": 1798006090.272,
+   "httpStatus": 500,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-submitauxblock-cached-bad-hex",
+    "jsonrpc": "2.0",
+    "method": "submitauxblock",
+    "params": [
+     "f4f3920ee2406fbe6dfb744cffdbdb4c31ef1e2cd7cc2b92deebe4724cc101f8",
+     "zz"
+    ]
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -1,
+     "message": "CDataStream::read(): end of data: iostream error"
+    },
+    "id": "probe-submitauxblock-cached-bad-hex"
+   }
+  },
+  {
+   "seq": 632,
+   "time": 1798006090.274,
+   "httpStatus": 500,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-submitauxblock-cached-short-proof",
+    "jsonrpc": "2.0",
+    "method": "submitauxblock",
+    "params": [
+     "f4f3920ee2406fbe6dfb744cffdbdb4c31ef1e2cd7cc2b92deebe4724cc101f8",
+     "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4b02e40226160a0f00"
+    ]
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -1,
+     "message": "CDataStream::read(): end of data: iostream error"
+    },
+    "id": "probe-submitauxblock-cached-short-proof"
+   }
+  },
+  {
+   "seq": 633,
+   "time": 1798006090.276,
+   "httpStatus": 200,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-submitauxblock-cached-wrong-proof",
+    "jsonrpc": "2.0",
+    "method": "submitauxblock",
+    "params": [
+     "f4f3920ee2406fbe6dfb744cffdbdb4c31ef1e2cd7cc2b92deebe4724cc101f8",
+     "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4b02e40226160a0f000000013f6c6d656f772d72656865617273616cfabe6d6d45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd01000000000000000000263200000000020000000000000000266a24aa21a9edaba853845ca69ecf839edcc97c4f9f4d34538c0745bc31b631e860e17e757609205fa012000000001600148c206db6b4a4defc529f3d92499fbf0df9be8c83000000006d17862fa7a4daaf024496d68206ef34de2eb2dd6519ca9e97cc70fc998a177b013683c71daeefdc7c6ccabf4530c0c39e5bbd0a30e89cf7ca637e06bfbdce01cc000000000000000000000000206c3a0bd49f453471148cc35bec2ce17ae42cc1a001a5f4cae57b8dc2a07f29f2509629763555b09058a21fb0bbac7e106e5af7f14122f9f7d8e3598b3b52d6fe6d652b6bffff7f2000000000"
+    ]
+   },
+   "response": {
+    "result": false,
+    "error": null,
+    "id": "probe-submitauxblock-cached-wrong-proof"
+   }
+  },
+  {
+   "seq": 634,
+   "time": 1798006090.278,
+   "httpStatus": 500,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-submitauxblock-cached-no-proof",
+    "jsonrpc": "2.0",
+    "method": "submitauxblock",
+    "params": [
+     "f4f3920ee2406fbe6dfb744cffdbdb4c31ef1e2cd7cc2b92deebe4724cc101f8"
+    ]
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -1,
+     "message": "submitauxblock <hash> <auxpow>\n\nsubmit a solved auxpow for a previously block created by 'createauxblock'.\n\nArguments:\n1. hash      (string, required) hash of the block to submit\n2. auxpow    (string, required) serialised auxpow found\n\nResult:\nxxxxx        (boolean) whether the submitted block was correct\n\nExamples:\n> dogecoin-cli submitauxblock \"hash\" \"serialised auxpow\"\n> curl --user myusername --data-binary '{\"jsonrpc\": \"1.0\", \"id\":\"curltest\", \"method\": \"submitauxblock\", \"params\": [\"hash\" \"serialised auxpow\"] }' -H 'content-type: text/plain;' http://127.0.0.1:22555/\n"
+    },
+    "id": "probe-submitauxblock-cached-no-proof"
+   }
+  },
+  {
+   "seq": 635,
+   "time": 1798006090.28,
+   "httpStatus": 500,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-submitauxblock-duplicate",
+    "jsonrpc": "2.0",
+    "method": "submitauxblock",
+    "params": [
+     "45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd",
+     "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4b02e40226160a0f000000013f6c6d656f772d72656865617273616cfabe6d6d45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd01000000000000000000263200000000020000000000000000266a24aa21a9edaba853845ca69ecf839edcc97c4f9f4d34538c0745bc31b631e860e17e757609205fa012000000001600148c206db6b4a4defc529f3d92499fbf0df9be8c83000000006d17862fa7a4daaf024496d68206ef34de2eb2dd6519ca9e97cc70fc998a177b013683c71daeefdc7c6ccabf4530c0c39e5bbd0a30e89cf7ca637e06bfbdce01cc000000000000000000000000206c3a0bd49f453471148cc35bec2ce17ae42cc1a001a5f4cae57b8dc2a07f29f2509629763555b09058a21fb0bbac7e106e5af7f14122f9f7d8e3598b3b52d6fe6d652b6bffff7f2000000000"
+    ]
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -8,
+     "message": "block hash unknown"
+    },
+    "id": "probe-submitauxblock-duplicate"
+   }
+  },
+  {
+   "seq": 636,
+   "time": 1798006090.281,
+   "httpStatus": 500,
+   "requestHeaders": {
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+   },
+   "request": {
+    "id": "probe-submitauxblock-unknown-hash",
+    "jsonrpc": "2.0",
+    "method": "submitauxblock",
+    "params": [
+     "0000000000000000000000000000000000000000000000000000000000000000",
+     "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4b02e40226160a0f000000013f6c6d656f772d72656865617273616cfabe6d6d45c3b11a11108d72cf011e7681493694e71f2542ced1566aff29ae63c4bc07fd01000000000000000000263200000000020000000000000000266a24aa21a9edaba853845ca69ecf839edcc97c4f9f4d34538c0745bc31b631e860e17e757609205fa012000000001600148c206db6b4a4defc529f3d92499fbf0df9be8c83000000006d17862fa7a4daaf024496d68206ef34de2eb2dd6519ca9e97cc70fc998a177b013683c71daeefdc7c6ccabf4530c0c39e5bbd0a30e89cf7ca637e06bfbdce01cc000000000000000000000000206c3a0bd49f453471148cc35bec2ce17ae42cc1a001a5f4cae57b8dc2a07f29f2509629763555b09058a21fb0bbac7e106e5af7f14122f9f7d8e3598b3b52d6fe6d652b6bffff7f2000000000"
+    ]
+   },
+   "response": {
+    "result": null,
+    "error": {
+     "code": -8,
+     "message": "block hash unknown"
+    },
+    "id": "probe-submitauxblock-unknown-hash"
+   }
+  }
+ ]
+}
