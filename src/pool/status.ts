@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import type { Server } from 'node:http';
+import type { Server, ServerResponse } from 'node:http';
 import type { Pool } from './pool.ts';
 import { SKIN_ICONS, loadSkin, skinFile } from '../skin/skin.ts';
 
@@ -122,7 +122,7 @@ ${payoutRows}
 <p>This is a Stratum pool for Scrypt miners. Point your mining machine or program at this address.</p>
 <div class="contract"><code>stratum+tcp://${esc(host)}:${st.minerPort}</code></div>
 <p>The username is your own ${esc(st.network)} address, optionally followed by a dot and a worker name, for example <code>${esc(st.network === 'main' ? 'lmeow' : st.network === 'testnet' ? 'tlmeow' : 'rlmeow')}1...address.rig1</code>. Any password works. Rewards go to that address.</p>
-<p>The pool keeps ${esc(st.feePercent)}% of each block. The rest is split over the last ${esc(st.pplnsWindow)} shares, weighted by the work of each share, once the block is ${esc(st.confirmations)} blocks deep. Orphaned blocks pay nobody. When your unpaid balance reaches ${esc(st.payoutThreshold)} LMEOW it is sent as an ordinary transfer, minus the network fee of ${esc(st.payoutTxFee)} LMEOW. The fee is 1,000 paws per byte of the transfer. The pool's first transfer ever carries its public key and costs ${esc(st.firstPayoutTxFee)} LMEOW. Every transfer after it costs ${esc(st.repeatPayoutTxFee)} LMEOW.</p>
+<p>The pool keeps ${esc(st.feePercent)}% of each block. The rest is split by work: the newest shares before the block, counted back until their work adds up to ${esc(st.pplnsBlocks)} times the work of that block, each paid for the work it stands for. Cheap shares cannot push out other miners, because only real work fills the window. The block is paid once it is ${esc(st.confirmations)} blocks deep and the node calls it settled. Orphaned blocks pay nobody. When your unpaid balance reaches ${esc(st.payoutThreshold)} LMEOW it is sent as an ordinary transfer, minus the network fee of ${esc(st.payoutTxFee)} LMEOW. The fee is 1,000 paws per byte of the transfer. The pool's first transfer ever carries its public key and costs ${esc(st.firstPayoutTxFee)} LMEOW. Every transfer after it costs ${esc(st.repeatPayoutTxFee)} LMEOW.</p>
 <p>New connections start at share difficulty ${esc(st.startDifficulty)} in the Scrypt convention, and each connection is adjusted to about one share every ${esc(st.shareTargetSeconds)} s. Raw numbers are at <a href="/stats">/stats</a>.</p>
 </div></section>
 </main>
@@ -133,32 +133,96 @@ ${payoutRows}
 </body></html>`;
 }
 
-export function startStatusServer(pool: Pool, host: string, port: number): Promise<Server> {
+// The path of a request target, or null when it is not one this page serves. Round 9 (F1): no
+// new URL on outside input. new URL threw on targets such as "//" or "//[" inside the handler,
+// and that stopped the whole pool process. The path is the text before the first "?". It must
+// start with one "/" followed by something other than "/" or "\\", and be at most 512 long.
+export function requestPath(target: string | undefined): string | null {
+  if (typeof target !== 'string') return null;
+  const q = target.indexOf('?');
+  const path = q === -1 ? target : target.slice(0, q);
+  if (path.length === 0 || path.length > 512 || path[0] !== '/') return null;
+  if (path.length > 1 && (path[1] === '/' || path[1] === '\\')) return null;
+  return path;
+}
+
+function answer400(res: ServerResponse): void {
+  try {
+    if (!res.headersSent) res.writeHead(400, { 'content-type': 'application/json' });
+    res.end('{"error":"bad request"}');
+  } catch {
+    // The answer itself failed (the link is gone). Drop the connection, never throw.
+    try {
+      res.destroy();
+    } catch {
+      // nothing left to do
+    }
+  }
+}
+
+// The two answers that read the ledger are kept for STATUS_REST times as long as they took to make, so
+// however often strangers ask, making them takes at most about 5 percent of the pool's one thread. A
+// quick answer is as good as fresh, a slow one is at most STATUS_MAX_MS old.
+const STATUS_REST = 19;
+const STATUS_MAX_MS = 10_000;
+
+export function restful<T>(make: () => T, clock: () => number = () => performance.now()): () => T {
+  let kept: { value: T; until: number } | null = null;
+  return () => {
+    const a = clock();
+    if (kept !== null && a < kept.until) return kept.value;
+    const value = make();
+    const b = clock();
+    kept = { value, until: b + Math.min(STATUS_MAX_MS, STATUS_REST * (b - a)) };
+    return value;
+  };
+}
+
+// Stands for the host of the request in the kept page.
+const HOST_MARK = '@@LMEOW-HOST@@';
+
+export function startStatusServer(pool: Pool, host: string, port: number, log: (line: string) => void = () => {}): Promise<Server> {
   const skin = loadSkin();
+  const statsText = restful(() => JSON.stringify(pool.stats()));
+  const page = restful(() => renderPage(pool.stats(), HOST_MARK));
   const server = createServer((req, res) => {
-    const path = new URL(req.url ?? '/', 'http://x').pathname;
-    if (req.method !== 'GET') {
-      res.writeHead(405, { 'content-type': 'application/json' }).end('{"error":"GET only"}');
-      return;
+    try {
+      const path = requestPath(req.url);
+      if (path === null) {
+        answer400(res);
+        return;
+      }
+      if (req.method !== 'GET') {
+        res.writeHead(405, { 'content-type': 'application/json' }).end('{"error":"GET only"}');
+        return;
+      }
+      const file = skinFile(skin, path);
+      if (file) {
+        res.writeHead(200, { 'content-type': file.type, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' }).end(file.body);
+        return;
+      }
+      if (path === '/stats') {
+        res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }).end(statsText());
+        return;
+      }
+      if (path === '/') {
+        const shown = (req.headers.host ?? host).replace(/:\d+$/, '');
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(page().split(HOST_MARK).join(esc(shown)));
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"not found"}');
+    } catch (e) {
+      log(`status page request failed, answered 400: ${(e as Error)?.message ?? String(e)}`);
+      answer400(res);
     }
-    const file = skinFile(skin, path);
-    if (file) {
-      res.writeHead(200, { 'content-type': file.type, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' }).end(file.body);
-      return;
-    }
-    if (path === '/stats') {
-      res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }).end(JSON.stringify(pool.stats()));
-      return;
-    }
-    if (path === '/') {
-      const shown = (req.headers.host ?? host).replace(/:\d+$/, '');
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(renderPage(pool.stats(), shown));
-      return;
-    }
-    res.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"not found"}');
   });
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, host, () => resolve(server));
+    server.listen(port, host, () => {
+      server.off('error', reject);
+      // Round 9 (F1 sweep): an 'error' on the listening server with no listener would throw and stop the process.
+      server.on('error', (e) => log(`status server error: ${e.message}`));
+      resolve(server);
+    });
   });
 }

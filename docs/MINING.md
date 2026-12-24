@@ -17,7 +17,7 @@ There is no account and no sign up. Open [lmeow.org/pool](https://lmeow.org/pool
 How the pool pays:
 
 - The pool keeps 1% of each block it finds.
-- The rest is split over the last 10,000 shares, weighted by the work in each share. Miners call this PPLNS.
+- The rest is split by work. The pool counts back over the newest shares before the block until their work adds up to 2 times the work of that block, and pays each share for the work in it. Miners call this PPLNS.
 - A block pays out once it is 20 blocks deep, about 20 minutes.
 - When your unpaid balance reaches 10 LMEOW, the pool sends it to your address by itself, minus the network fee.
 
@@ -60,6 +60,8 @@ The pool program in [`src/pool`](../src/pool) is the same one the public pool ru
    ```
 
 Miners connect to port 9340. The status page is on port 9341. `node src/pool/main.ts --help` lists every field, with share difficulty, the payout threshold and the connection limit for each internet address.
+
+The node behind a pool must keep every block, so do not prune it. Before you replace a pool that already runs, read the pool's guide, [`src/pool/README.md`](../src/pool/README.md). It says how to check the new program against your live records first, and what each line that starts with MUST ACT asks of you.
 
 Mining alone works the same way. Run your own node and your own pool, and point your machine at it.
 

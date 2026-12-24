@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
-import { BACKUP_PUBKEY_BYTES, COIN, PUBKEY_BYTES, getParams, isValidMnemonic, keyFromMnemonic } from '../core/index.ts';
+import { BACKUP_PUBKEY_BYTES, COIN, PUBKEY_BYTES, decodeAddress, getParams, isValidMnemonic, keyFromMnemonic } from '../core/index.ts';
 import { WrongPasswordError, readKeystore, unlockKeystore, validateKeystoreShape } from '../wallet/keystore.ts';
 import type { KeystoreFile } from '../wallet/keystore.ts';
 import { askPassword } from '../signer/password.ts';
@@ -16,7 +16,8 @@ export interface PoolConfig {
   // Only the derived key is kept. The phrase and the password are not stored.
   key: WalletKey;
   feeBps: number;
-  pplnsWindow: number;
+  // Round 9 (F4): the PPLNS window is an amount of work, this many blocks' work at the found block's difficulty.
+  pplnsBlocks: number;
   payoutThreshold: bigint;
   confirmations: number;
   dataDir: string;
@@ -28,9 +29,18 @@ export interface PoolConfig {
   pollMs: number;
 }
 
-export const HELP = `Usage: node src/pool/main.ts --config <file.json>
+export const HELP = `Usage: node src/pool/main.ts --config <file.json> [--check]
 
 Runs an LMEOW mining pool against one node.
+
+--new-ledger            only for the first start of a fresh key: lets the pool make a new
+                        ledger when dataDir holds none. Read from the command line only.
+--new-ledger-for <addr> with --new-ledger, for a key the chain has seen: names the pool
+                        address to confirm a new empty ledger on purpose.
+
+--check reads the config as a real start would, reads the node and runs the ledger
+check on a copy of the ledger. It asks for no password, opens no port and writes
+nothing. It exits 0 only when a real start would get past every point it prints.
 
 Config file fields (JSON). Only network, nodeUrl and a key are required.
   network               main, testnet or regtest
@@ -45,7 +55,9 @@ Config file fields (JSON). Only network, nodeUrl and a key are required.
   minerPort             Stratum port for miners. Default 9340
   statusPort            status page and /stats. Default 9341
   feePercent            pool fee. Default 1. Two decimals at most.
-  pplnsWindow           shares counted when a block matures. Default 10000
+  pplnsBlocks           the reward of a block is split over the newest shares whose work sums
+                        to this many times the work of that block. Default 2. Replaces
+                        pplnsWindow, which counted shares and is refused
   payoutThreshold       LMEOW balance that triggers a payout. Default "10"
   confirmations         block depth before credits and payouts. Default 20
   dataDir               folder for pool.sqlite. Default ./pool-data next to the config
@@ -58,6 +70,10 @@ Config file fields (JSON). Only network, nodeUrl and a key are required.
   maxConnectionsPerIp   Default 16
   maxInvalidStreak      invalid shares in a row before a connection is dropped. Default 25
   pollMs                how often the node tip is checked. Default 1000
+  auxSwitchHeight       testnet and regtest only, refused on main: the merged mining
+                        switch height for a rehearsal. Give the node the same value
+                        with --aux-switch-height. The pool checks every template's
+                        version against it. Default: the network's own value.
 
 The pool key is a hot wallet. It pays miners, so whoever copies a plain phrase
 file takes the pool's balance. With an encrypted wallet file the pool asks for
@@ -143,11 +159,21 @@ function unlockWallet(params: Params, file: KeystoreFile, path: string, password
   }
 }
 
+// A rehearsal switch height, as the node takes it from --aux-switch-height. Main always keeps its own.
+function withSwitch(params: Params, v: unknown): Params {
+  if (v === undefined) return params;
+  if (params.name === 'main') fail('auxSwitchHeight is refused on main. Main takes its switch height from the release.');
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1) fail('auxSwitchHeight must be a whole number of at least 1');
+  return { ...params, auxSwitchHeight: v };
+}
+
 // The password, when given, unlocks an encrypted keyFile. It is used once and not kept.
-export function parseConfig(raw: Record<string, unknown>, baseDir: string, password?: string): PoolConfig {
+// opts.noKey (round 9, check mode): an encrypted wallet file is not opened. The key is a stand in
+// that carries only the file's address, so nothing can be signed with it.
+export function parseConfig(raw: Record<string, unknown>, baseDir: string, password?: string, opts: { noKey?: boolean } = {}): PoolConfig {
   const network = raw.network;
   if (network !== 'main' && network !== 'testnet' && network !== 'regtest') fail('network must be main, testnet or regtest');
-  const params = getParams(network as NetworkName);
+  const params = withSwitch(getParams(network as NetworkName), raw.auxSwitchHeight);
   if (typeof raw.nodeUrl !== 'string' || !/^https?:\/\//.test(raw.nodeUrl)) fail('nodeUrl must be an http URL');
 
   let key: WalletKey;
@@ -155,7 +181,16 @@ export function parseConfig(raw: Record<string, unknown>, baseDir: string, passw
     const keyPath = resolve(baseDir, raw.keyFile);
     const found = readKeyFile(keyPath);
     if (found.kind === 'wallet') {
-      key = unlockWallet(params, found.file, keyPath, password);
+      if (opts.noKey) {
+        if (found.file.network !== params.name) fail(wrongNetwork(found.file, params, keyPath));
+        let address: Uint8Array;
+        try {
+          address = decodeAddress(params, found.file.address);
+        } catch {
+          fail(`keyFile ${keyPath} holds no address for ${params.name}`);
+        }
+        key = { publicKey: new Uint8Array(0), secretKey: new Uint8Array(0), backupPublicKey: new Uint8Array(0), backupSecretKey: new Uint8Array(0), address };
+      } else key = unlockWallet(params, found.file, keyPath, password);
     } else {
       if (network === 'main') fail(plainRefusedOnMain(keyPath));
       key = phraseKey(found.words);
@@ -190,6 +225,7 @@ export function parseConfig(raw: Record<string, unknown>, baseDir: string, passw
   }
 
   const regtest = network === 'regtest';
+  if ('pplnsWindow' in raw) fail('pplnsWindow counted shares and was removed: a miner could push every honest share out of a count with cheap shares. Use pplnsBlocks, the window as an amount of work in blocks of the found block (default 2). Remove pplnsWindow from the config.');
   for (const old of ['startShareDifficulty', 'minShareDifficulty', 'verifyThreads']) {
     if (old in raw) fail(`${old} was removed with the move to Scrypt and Stratum. Use startDifficulty and minDifficulty (Stratum share difficulty).`);
   }
@@ -205,7 +241,7 @@ export function parseConfig(raw: Record<string, unknown>, baseDir: string, passw
     statusPort: int(raw.statusPort, 'statusPort', 9341, 0, 65535),
     key,
     feeBps,
-    pplnsWindow: int(raw.pplnsWindow, 'pplnsWindow', 10_000, 1, 10_000_000),
+    pplnsBlocks: int(raw.pplnsBlocks, 'pplnsBlocks', 2, 1, 1000),
     payoutThreshold,
     confirmations: int(raw.confirmations, 'confirmations', 20, 1, 10_000),
     dataDir: resolve(baseDir, typeof raw.dataDir === 'string' ? raw.dataDir : 'pool-data'),
