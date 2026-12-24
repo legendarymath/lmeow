@@ -26,7 +26,7 @@ Bitcoin, Dogecoin, Ethereum and Solana sign every payment with elliptic curve ma
 - **Mined with Scrypt.** The same puzzle as Dogecoin and Litecoin, with the same settings. The machines that mine those coins mine LMEOW.
 - **A real cap.** Dogecoin pays 10,000 coins a block forever. LMEOW pays 9,999, because a cat has nine lives, and the reward halves every 2,100,000 blocks. Fewer than 91.9 billion LMEOW can ever exist.
 - **No head start for the first miner.** The reward starts near zero and climbs in even steps to the full 9,999 over the first 20,160 blocks, about 14 days.
-- **Hard to rewrite while it is small.** A node refuses to undo more than 10 blocks unless the attacker shows twice the work. For the first 180 days, signed checkpoints also pin history every 10 blocks.
+- **Hard to rewrite while it is small.** At a steady difficulty a node refuses to undo more than 10 blocks unless the attacker shows twice the work. For the first 180 days, signed checkpoints also pin history every 10 blocks.
 
 ## The numbers
 
@@ -39,7 +39,7 @@ Bitcoin, Dogecoin, Ethereum and Solana sign every payment with elliptic curve ma
 | Slow start | Reward grows in even steps over the first 20,160 blocks |
 | Most that can ever exist | 91,895,015,078.58393146 LMEOW |
 | Reserve | 50,000,000,000 LMEOW made in block 0, counted inside that limit |
-| Difficulty | Adjusts after every block. Dogecoin's rule, with one hardening |
+| Difficulty | Adjusts after every block. Dogecoin's rule, with one hardening and a stall guard |
 | Signatures | ML-DSA-65 every day, SLH-DSA-SHAKE-192s as backup |
 | Block size limit | 4 MB |
 | Smallest piece | 0.00000001 LMEOW, called a paw |
@@ -121,8 +121,9 @@ The tests include real Dogecoin and Litecoin block headers, so you can see that 
 
 Plain facts, so nobody has to guess.
 
+- **The rules changed at block 1380.** Merged mining and a stall guard switched on there. A node from before the change stops at block 1379. [Run a node](docs/RUN_A_NODE.md#update-a-node-from-before-block-1380) says how to update it.
 - **It is new.** The main network's first block is stamped 2026-12-23, 00:59 UTC. LMEOW has not had an outside security audit. The code is here so that you can read it and break it.
-- **Checkpoints are signed by the LMEOW team for the first 259,200 blocks**, about 180 days. The checkpoint key pins history. It cannot make coins, spend anyone's coins or change a rule, and it cannot make a node undo more than 10 blocks. After block 259,200 no signed checkpoint counts. [How LMEOW works](docs/HOW_IT_WORKS.md) says what a thief with that key could and could not do.
+- **Checkpoints are signed by the LMEOW team for the first 259,200 blocks**, about 180 days. The checkpoint key pins history. It cannot make coins, spend anyone's coins or change a rule, and it cannot make a node break the rewrite limit. After block 259,200 no signed checkpoint counts. [How LMEOW works](docs/HOW_IT_WORKS.md) says what a thief with that key could and could not do.
 - **The reserve is one address anyone can watch.** The 50,000,000,000 LMEOW from block 0 sit in `lmeow1qpvf79udsgupjl0k9kwm05f0pmvtrae92szdsprdq4je8e8pcps5wcs5w3p`. Coins leave it only through release transfers, and every release is on the chain for anyone to see. The site explains the [supply](https://lmeow.org/supply) and [the door](https://lmeow.org/the-door) between the coin and the LMEOW token.
 - **The door programs are not in this repository yet.**
 - **Some comments in the code point at files that are not here**, such as `docs/SPEC.md`. That is our working specification. It is not published yet. The code is unchanged from what runs on the network, comments included.

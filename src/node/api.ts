@@ -1,12 +1,15 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { createHash } from 'node:crypto';
 import {
   ConsensusError,
   blockId,
+  auxLeafOfBlockId,
+  blockSize,
+  checkAuxPow,
   decodeAddress,
   encodeAddress,
-  fromHex,
   genesisId,
   headerToJson,
   parseCert,
@@ -22,6 +25,8 @@ import {
   txId,
   txToJson,
 } from '../core/index.ts';
+// Only a function: p2p.ts imports api.ts for types only, so there is no cycle at run time.
+import { PEER_FAULT_TX_CODES, fromHex, slotKey } from './p2p.ts';
 import type {
   Account,
   Block,
@@ -61,15 +66,20 @@ export interface Template {
   header: BlockHeader;
   txs: Tx[];
   reward: bigint;
+  // See chain.ts. A chain that leaves it out answers null.
+  difficultyUntil?: number | null;
 }
 
 export interface NodeChain {
+  // True when a weighed answer to POST /mining/submit is a far fork. Optional, far when missing.
+  ownForkIsFar?(): boolean;
   readonly params: Params;
   tip(): { height: number; id: Bytes; header: BlockHeader; chainWork: bigint };
   blockAt(height: number): Block | undefined;
   blockById(id: Bytes): { block: Block; height: number; onBestChain: boolean } | undefined;
   headerAt(height: number): BlockHeader | undefined;
-  headerById(id: Bytes): { header: BlockHeader; height: number; onBestChain: boolean } | undefined;
+  // auxpow: the stored proof of a merge mined block, kept when the block is pruned.
+  headerById(id: Bytes): { header: BlockHeader; height: number; onBestChain: boolean; auxpow?: Bytes | null } | undefined;
   lowestBlock(): number;
   pruning(): boolean;
   hasBlock(id: Bytes): boolean;
@@ -85,10 +95,12 @@ export interface NodeChain {
   keyKnown(addressHash: Bytes): boolean;
   addTx(tx: Tx): TxResult;
   tx(id: Bytes): { tx: Tx; height: number | null; confirmations: number } | undefined;
+  // True for a waiting or stored transfer. Reads no row, so a damaged one answers true as well.
+  hasTx?(id: Bytes): boolean;
   mempool(): Tx[];
   history(addressHash: Bytes, limit: number, beforeHeight?: number): { txid: Bytes; height: number; tx: Tx }[];
   buildTemplate(miner: Bytes, extra: Bytes): Template;
-  submitTemplate(templateId: string, header: BlockHeader): AcceptResult;
+  submitTemplate(templateId: string, header: BlockHeader, auxpow?: Bytes): AcceptResult;
   addCert(cert: CheckpointKeyCert): CheckpointResult;
   addCheckpoint(cp: Checkpoint): CheckpointResult;
   latestCheckpoint(): Checkpoint | undefined;
@@ -97,6 +109,10 @@ export interface NodeChain {
   alarmHeight(): number | null;
   supply(): { mined: bigint; reserveRemaining: bigint; released: bigint; max: bigint };
   hashrateEstimate(): number;
+  // Round 6: true when the block at this height is on the best chain and settled (chain.ts settledAt).
+  settledAt?(height: number): boolean;
+  // Round 7: 'checkpoint', 'work' or null (chain.ts settledBy).
+  settledBy?(height: number): 'checkpoint' | 'work' | null;
   on(event: string, listener: (payload: any) => void): unknown;
   off(event: string, listener: (payload: any) => void): unknown;
 }
@@ -136,6 +152,14 @@ export interface ApiOptions {
   checker?: CheckerView;
   host?: string;
   port: number;
+  // Where a server error after listen is written, such as a failed accept when the process is
+  // out of file handles. The node goes on: one failed accept loses one connection.
+  log?: (line: string) => void;
+  // The bounds on long reads and answers. Defaults READ_SHARE and its neighbours.
+  readShare?: number;
+  readBurstMs?: number;
+  maxUnread?: number;
+  answerIdleMs?: number;
 }
 
 export interface ApiServer {
@@ -147,6 +171,151 @@ const MAX_BODY_BYTES = 64 * 1024;
 const MAX_HISTORY = 500;
 const KEEPALIVE_MS = 15_000;
 const MAX_STREAMS = 64;
+// Round 7 (H3): event streams per remote address (the socket's own address, never a forwarded
+// header), and the unsent bytes after which a stream that does not read is closed.
+const MAX_STREAMS_PER_ADDRESS = 4;
+const MAX_STREAM_BACKLOG = 256 * 1024;
+
+// Build round 6 (PP19, PP20). Every request runs on the one thread that also relays blocks. The
+// long ones (a history, a block with its transfers) and transfers with a wrong signature are
+// bounded for all callers together, because behind a proxy on this machine all callers share one
+// address. Long reads run in pieces of READ_PIECE transfers, about 10 ms, with a turn of the
+// event loop between two pieces. Together they take at most READ_SHARE of the thread once
+// READ_BURST_MS is spent. The front door still has to limit each of its callers.
+const READ_PIECE = 16;
+const READ_SHARE = 0.4;
+const READ_BURST_MS = 1_000;
+// Reads that run or wait, by class: a block without its transfers, a history of up to
+// SMALL_HISTORY rows, anything longer. A lower class goes first at every piece. Past the bound,
+// or past READS_PER_ADDRESS for one address that is not loopback, the answer is 503 busy.
+const READS_MAX = [256, 64, 16] as const;
+const READS_PER_ADDRESS = 8;
+const SMALL_HISTORY = 50;
+// Wrong signatures sent to POST /tx take at most this share of the thread. While that is spent,
+// transfers wait in line for their check, at most TX_CHECKS_MAX of them.
+const BAD_TX_SHARE = 0.2;
+const BAD_TX_BURST_MS = 500;
+const TX_CHECKS_MAX = 64;
+// Transfers whose bytes alone make them wrong, by id with the refusal, the oldest dropped.
+const BAD_TXS_KEPT = 1_000;
+// Answer bytes that wait for callers to read them. Past it no long read begins. A caller that
+// takes nothing of an answer for ANSWER_IDLE_MS is let go.
+const MAX_UNREAD = 64 * 1024 * 1024;
+const ANSWER_IDLE_MS = 30_000;
+
+// Hands the thread to jobs one piece at a time. A job calls piece() before each piece of its
+// work. The time of a piece is paid from a bucket of milliseconds that holds burstMs and refills
+// by share of the time that passes. While it is empty nobody gets a piece. A job in progress goes
+// on before one of its class that has not begun, so few answers are half built at a time.
+export class WorkLane {
+  private readonly share: number;
+  private readonly burstMs: number;
+  private readonly max: readonly number[];
+  private tokens: number;
+  private at = performance.now();
+  private readonly waiting: (() => void)[][];
+  private readonly count: number[];
+  private readonly perKey = new Map<string, number>();
+  private running = false;
+  private planned = false;
+
+  constructor(share: number, burstMs: number, max: readonly number[]) {
+    this.share = share;
+    this.burstMs = burstMs;
+    this.max = max;
+    this.tokens = burstMs;
+    this.waiting = max.map(() => []);
+    this.count = max.map(() => 0);
+  }
+
+  // key: the caller's address key, null for loopback. pay: whether the time of the job so far is
+  // to be paid, asked at the end of each piece.
+  async run<T>(cls: number, key: string | null, job: (piece: () => Promise<void>) => Promise<T>, pay: () => boolean = () => true): Promise<T> {
+    const mine = key === null ? 0 : (this.perKey.get(key) ?? 0);
+    if (this.count[cls] >= this.max[cls] || mine >= READS_PER_ADDRESS) throw new HttpError(503, 'busy', 'this node has too many long requests now, try again in a moment');
+    this.count[cls]++;
+    if (key !== null) this.perKey.set(key, mine + 1);
+    let from = -1;
+    const end = () => {
+      if (from < 0) return;
+      this.refill();
+      if (pay()) this.tokens -= performance.now() - from;
+      from = -1;
+      this.running = false;
+    };
+    const piece = async (): Promise<void> => {
+      const begun = from >= 0;
+      end();
+      await new Promise<void>((go) => {
+        if (begun) this.waiting[cls].unshift(go);
+        else this.waiting[cls].push(go);
+        this.plan();
+      });
+      from = performance.now();
+    };
+    try {
+      await piece();
+      return await job(piece);
+    } finally {
+      end();
+      this.count[cls]--;
+      if (key !== null) {
+        const n = (this.perKey.get(key) ?? 1) - 1;
+        if (n <= 0) this.perKey.delete(key);
+        else this.perKey.set(key, n);
+      }
+      this.plan();
+    }
+  }
+
+  private refill(): void {
+    const now = performance.now();
+    this.tokens = Math.min(this.burstMs, this.tokens + (now - this.at) * this.share);
+    this.at = now;
+  }
+
+  private plan(): void {
+    if (this.planned || this.running || this.waiting.every((w) => w.length === 0)) return;
+    this.planned = true;
+    this.refill();
+    const next = () => {
+      this.planned = false;
+      const go = this.waiting.find((w) => w.length > 0)?.shift();
+      if (!go) return;
+      this.running = true;
+      go();
+    };
+    if (this.tokens > 0) setImmediate(next);
+    else setTimeout(next, Math.min(1000, Math.ceil(-this.tokens / this.share) + 1));
+  }
+}
+
+// Round 7 (H3): writes one event to a stream, and closes the stream once its unsent bytes pass
+// MAX_STREAM_BACKLOG. The close runs the stream's cleanup, which frees its slot. Answers true when
+// the stream is closed. Exported for the tests.
+export function writeEvent(res: Pick<ServerResponse, 'destroyed' | 'write' | 'writableLength' | 'destroy'>, text: string): boolean {
+  if (res.destroyed) return true;
+  res.write(text);
+  if (res.writableLength > MAX_STREAM_BACKLOG) {
+    res.destroy();
+    return true;
+  }
+  return false;
+}
+
+// The key the per address stream cap goes by, or null for a loopback caller (127.0.0.0/8, ::1 and
+// ::ffff:127.x). Behind a proxy on the same machine every caller is loopback, so a cap there would
+// let one caller shut out all the others. Loopback callers share only the node wide MAX_STREAMS, and
+// the proxy must limit streams per client itself. Exported for the tests.
+// Round 8 (FAULT_P5): the key is the parsed address grouped as the peer code groups inbound slots
+// (slotKey: an IPv6 address by its /32, IPv4 by its address, mapped IPv4 as IPv4), so the long and
+// short forms of one address, or two addresses of one network, are one caller.
+export function streamLimitKey(address: string | undefined): string | null {
+  if (address === undefined) return '?';
+  const k = slotKey(address);
+  if (k === '::1' || k.startsWith('127.')) return null;
+  return k;
+}
 const SSE_EVENTS = ['block', 'reorg', 'reorg-refused', 'checkpoint', 'alarm'] as const;
 const CHECKER_EVENTS = ['checker-disagreement', 'checker-down', 'checker-ok'] as const;
 const CHECKPOINTS_CLOSED_MESSAGE =
@@ -176,12 +345,36 @@ function toJsonValue(v: unknown): unknown {
 }
 
 function send(res: ServerResponse, status: number, body: unknown): void {
-  const text = JSON.stringify(body);
+  sendText(res, status, JSON.stringify(body));
+}
+
+function sendText(res: ServerResponse, status: number, text: string): void {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(text),
   });
   res.end(text);
+}
+
+// The longest request target the node reads. The longest real one, a template with a miner and
+// an extra text, is a few hundred characters.
+const MAX_TARGET = 2048;
+
+// The path and query of a request target, read without new URL: a target such as "//[/../status"
+// makes new URL throw, and a throw outside a catch stops the node. The path is the text before
+// the first "?". It must start with one "/" and then neither "/" nor "\", hold only printable
+// ASCII with no "#", and have no "." or ".." part. Anything else is a 400. Pure and total: it
+// never throws for any string.
+export function readTarget(raw: string | undefined): { parts: string[]; path: string; query: URLSearchParams } | null {
+  const text = raw ?? '/';
+  if (text.length === 0 || text.length > MAX_TARGET) return null;
+  if (!/^[\x21-\x7e]+$/.test(text)) return null;
+  const q = text.indexOf('?');
+  const pathText = q === -1 ? text : text.slice(0, q);
+  if (pathText[0] !== '/' || pathText[1] === '/' || pathText[1] === '\\' || pathText.includes('#')) return null;
+  const parts = pathText.split('/').filter((p) => p !== '');
+  if (parts.some((p) => p === '.' || p === '..')) return null;
+  return { parts, path: '/' + parts.join('/'), query: new URLSearchParams(q === -1 ? '' : text.slice(q + 1)) };
 }
 
 function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -241,17 +434,85 @@ function intParam(text: string | null, name: string, min: number, max: number): 
   return n;
 }
 
-function blockJson(chain: NodeChain, block: Block, height: number, onBestChain: boolean, full: boolean) {
+// What the explorer shows of a merged mining proof, or null for a block without one.
+// parentHash: sha256d of the 80 byte parent header, in display order. parentVersion: the
+// parent header's version as an unsigned 32 bit number. coinbaseBytes and bytes: the sizes of
+// the parent coinbase and of the whole proof. treeSize: the slots of the merged mining tree.
+function auxJson(proof: Bytes | null | undefined, id: Bytes, chainId: number) {
+  if (proof === null || proof === undefined) return null;
+  // Every proof here comes from this node's own store. One that does not read, or no longer
+  // commits to its block id, is damage on this node: a server fault, never a fault of the
+  // caller's request. The check reads no work, so it costs no Scrypt.
+  let a: ReturnType<typeof checkAuxPow>;
+  try {
+    a = checkAuxPow(auxLeafOfBlockId(id), chainId, proof);
+  } catch (err) {
+    throw new Error(`the store of this node is damaged: a stored proof does not read back (${(err as Error).message})`);
+  }
+  const once = createHash('sha256').update(a.parentHeader).digest();
+  const parentHash = new Uint8Array(createHash('sha256').update(once).digest()).reverse();
+  const p = a.parentHeader;
+  return {
+    parentHash: toHex(parentHash),
+    parentVersion: (p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24)) >>> 0,
+    coinbaseBytes: a.coinbase.length,
+    treeSize: 2 ** a.chainBranch.length,
+    chainIndex: a.chainIndex,
+    bytes: proof.length,
+  };
+}
+
+// A read of this node's own store. A row that does not read back is damage here, so it is a server
+// fault for this one request and never a fault of the caller (PP4): the parsers throw
+// ConsensusError, which would be answered as a 400.
+function ownRead<T>(read: () => T): T {
+  try {
+    return read();
+  } catch (e) {
+    if (e instanceof ConsensusError) throw new Error(`the store of this node is damaged: ${e.message}`);
+    throw e;
+  }
+}
+
+function settled(chain: NodeChain, height: number): boolean {
+  return chain.settledAt ? chain.settledAt(height) : false;
+}
+
+// Round 7: why a block on the best chain is settled. null when it is not, or not on the best chain.
+function settledBy(chain: NodeChain, height: number, onBest: boolean): 'checkpoint' | 'work' | null {
+  if (!onBest) return null;
+  if (chain.settledBy) return chain.settledBy(height);
+  return settled(chain, height) ? 'work' : null;
+}
+
+// The JSON text of each transfer, READ_PIECE of them at a time.
+async function txTexts<T>(list: T[], text: (t: T) => string, step: () => Promise<void>): Promise<string> {
+  const out: string[] = [];
+  for (let i = 0; i < list.length; i++) {
+    if (i > 0 && i % READ_PIECE === 0) await step();
+    out.push(text(list[i]));
+  }
+  return `[${out.join(',')}]`;
+}
+
+// The JSON text of a block. The fields and their order are those of one object: the header, the
+// facts about the chain, txIds, txs when asked for, auxpow. The facts are read in the first piece.
+async function blockText(chain: NodeChain, block: Block, height: number, onBestChain: boolean, full: boolean, step: () => Promise<void>): Promise<string> {
   const tipHeight = chain.tip().height;
-  const out: Record<string, unknown> = {
+  const head = JSON.stringify({
     ...headerToJson(block.header),
-    size: serializeBlock(block).length,
+    // The whole block: header, proof with its length when there is one, and body.
+    size: blockSize(block),
     onBestChain,
     confirmations: onBestChain ? tipHeight - height + 1 : 0,
-    txIds: block.txs.map((t) => toHex(txId(t))),
-  };
-  if (full) out.txs = block.txs.map((t) => txToJson(chain.params, t));
-  return out;
+    // Round 6: settled by the far fork rule or a checkpoint, not by a count of blocks (settledAt).
+    settled: onBestChain && settled(chain, height),
+    settledBy: settledBy(chain, height, onBestChain),
+  });
+  const aux = JSON.stringify(auxJson(block.auxpow, blockId(block.header), chain.params.auxChainId));
+  const ids = await txTexts(block.txs, (t) => `"${toHex(txId(t))}"`, step);
+  const txs = full ? `,"txs":${await txTexts(block.txs, (t) => JSON.stringify(txToJson(chain.params, t)), step)}` : '';
+  return `${head.slice(0, -1)},"txIds":${ids}${txs},"auxpow":${aux}}`;
 }
 
 function checkpointJson(cp: Checkpoint) {
@@ -272,9 +533,15 @@ function certJson(c: CheckpointKeyCert) {
   };
 }
 
-function acceptError(r: AcceptResult): { code: string; message: string } {
+function acceptError(r: AcceptResult, far = true): { code: string; message: string } {
   if (r.status === 'rejected') return { code: r.code, message: r.message };
   if (r.status === 'known') return { code: 'duplicate', message: 'block already known' };
+  if (r.status === 'weighed' && !far) {
+    return {
+      code: 'weighed',
+      message: 'this block would not become the tip. The node counted its work and stores it once its branch has more work than the tip.',
+    };
+  }
   if (r.status === 'weighed') {
     return {
       code: 'far-fork',
@@ -288,6 +555,38 @@ export function startApi(opts: ApiOptions): Promise<ApiServer> {
   const { chain, net, checker } = opts;
   const params = chain.params;
   const streams = new Set<ServerResponse>();
+  const reads = new WorkLane(opts.readShare ?? READ_SHARE, opts.readBurstMs ?? READ_BURST_MS, READS_MAX);
+  const checks = new WorkLane(BAD_TX_SHARE, BAD_TX_BURST_MS, [TX_CHECKS_MAX]);
+  const badTxs = new Map<string, { code: string; message: string }>();
+  // Answers of long reads that their callers have not read to the end.
+  const unread = new Set<ServerResponse>();
+
+  // Runs one long read and sends its text. Stops at the next piece once the caller is gone.
+  async function longRead(req: IncomingMessage, res: ServerResponse, cls: number, job: (step: () => Promise<void>) => Promise<string>): Promise<void> {
+    // Asked again when its turn comes: the reads before it may have filled the room.
+    const room = () => {
+      let waiting = 0;
+      for (const r of unread) waiting += r.writableLength;
+      if (cls > 0 && waiting > (opts.maxUnread ?? MAX_UNREAD)) throw new HttpError(503, 'busy', 'too many answers of this node wait to be read, try again in a moment');
+    };
+    room();
+    const text = await reads.run(cls, streamLimitKey(req.socket.remoteAddress), (piece) => {
+      const step = async () => {
+        await piece();
+        if (res.destroyed) throw new Error('the caller is gone');
+      };
+      if (res.destroyed) throw new Error('the caller is gone');
+      room();
+      return job(step);
+    });
+    unread.add(res);
+    res.once('close', () => unread.delete(res));
+    // Runs out only when nothing moves on the connection, and ends with the answer.
+    res.setTimeout(opts.answerIdleMs ?? ANSWER_IDLE_MS, () => res.destroy());
+    sendText(res, 200, text);
+  }
+  // Open event streams per remote address (round 7, H3).
+  const streamsFrom = new Map<string, number>();
 
   function status() {
     const t = chain.tip();
@@ -298,6 +597,8 @@ export function startApi(opts: ApiOptions): Promise<ApiServer> {
       height: t.height,
       // The height from which only backup signatures count, or null when it is not set.
       backupSwitchHeight: params.backupSwitchHeight,
+      // The height from which merged mining and the difficulty guard apply, or null when it is not set.
+      auxSwitchHeight: params.auxSwitchHeight,
       // The id of this chain's first block. Every signed transaction names it.
       genesisId: toHex(genesisId(params)),
       tipId: toHex(t.id),
@@ -328,6 +629,17 @@ export function startApi(opts: ApiOptions): Promise<ApiServer> {
     if (streams.size >= MAX_STREAMS) {
       throw new HttpError(503, 'too-many-streams', `this node serves at most ${MAX_STREAMS} event streams`);
     }
+    // The socket's own address, never a forwarded header. Loopback is not capped (streamLimitKey).
+    const from = streamLimitKey(req.socket.remoteAddress);
+    if (from !== null) {
+      const held = streamsFrom.get(from) ?? 0;
+      if (held >= MAX_STREAMS_PER_ADDRESS) {
+        throw new HttpError(503, 'too-many-streams', `this node serves at most ${MAX_STREAMS_PER_ADDRESS} event streams to one address`);
+      }
+      streamsFrom.set(from, held + 1);
+    }
+    // A stream whose reader has let MAX_STREAM_BACKLOG bytes pile up is closed. close runs cleanup.
+    const put = (text: string) => void writeEvent(res, text);
     res.writeHead(200, {
       'content-type': 'text/event-stream',
       'cache-control': 'no-cache',
@@ -337,73 +649,89 @@ export function startApi(opts: ApiOptions): Promise<ApiServer> {
     res.write(': connected\n\n');
     const handlers = SSE_EVENTS.map((name) => {
       const fn = (payload: unknown) => {
-        res.write(`event: ${name}\ndata: ${JSON.stringify(toJsonValue(payload))}\n\n`);
+        put(`event: ${name}\ndata: ${JSON.stringify(toJsonValue(payload))}\n\n`);
       };
       chain.on(name, fn);
       return [name, fn] as const;
     });
     const checkerHandlers = (checker ? CHECKER_EVENTS : []).map((name) => {
       const fn = (payload: unknown) => {
-        res.write(`event: ${name}\ndata: ${JSON.stringify(toJsonValue(payload))}\n\n`);
+        put(`event: ${name}\ndata: ${JSON.stringify(toJsonValue(payload))}\n\n`);
       };
       checker!.on(name, fn);
       return [name, fn] as const;
     });
-    const timer = setInterval(() => res.write(': keepalive\n\n'), KEEPALIVE_MS);
+    const timer = setInterval(() => put(': keepalive\n\n'), KEEPALIVE_MS);
     streams.add(res);
+    let done = false;
     const cleanup = () => {
       clearInterval(timer);
+      if (!done && from !== null) {
+        done = true;
+        const n = (streamsFrom.get(from) ?? 1) - 1;
+        if (n <= 0) streamsFrom.delete(from);
+        else streamsFrom.set(from, n);
+      }
       for (const [name, fn] of handlers) chain.off(name, fn);
       for (const [name, fn] of checkerHandlers) checker!.off(name, fn);
       streams.delete(res);
     };
     req.on('close', cleanup);
     res.on('close', cleanup);
+    res.on('error', cleanup);
   }
 
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    const parts = url.pathname.split('/').filter((p) => p !== '');
+    const target = readTarget(req.url);
+    if (target === null) throw new HttpError(400, 'bad-target', 'the request target is not a plain path');
+    const { parts, path, query } = target;
     const method = req.method ?? 'GET';
-    const path = '/' + parts.join('/');
 
     if (method === 'GET') {
       if (path === '/status') return send(res, 200, status());
 
       if (parts[0] === 'block' && parts.length === 2) {
         const key = parts[1];
-        let found: { block: Block; height: number; onBestChain: boolean } | undefined;
-        if (/^\d{1,15}$/.test(key)) {
-          const h = Number(key);
-          const block = chain.blockAt(h);
-          if (block) found = { block, height: h, onBestChain: true };
-        } else {
-          found = chain.blockById(hexId(key, 'block id'));
-        }
-        const full = url.searchParams.get('full') === '1';
-        if (!found) {
-          // A pruned block still has its header. Only its transactions are gone.
-          let head: { header: BlockHeader; height: number; onBestChain: boolean } | undefined;
-          if (/^\d{1,15}$/.test(key)) {
-            const header = chain.headerAt(Number(key));
-            if (header) head = { header, height: Number(key), onBestChain: true };
+        const byHeight = /^\d{1,15}$/.test(key);
+        const id = byHeight ? null : hexId(key, 'block id');
+        const full = query.get('full') === '1';
+        return longRead(req, res, full ? 2 : 0, async (step) => {
+          let found: { block: Block; height: number; onBestChain: boolean } | undefined;
+          if (id === null) {
+            const h = Number(key);
+            const block = ownRead(() => chain.blockAt(h));
+            if (block) found = { block, height: h, onBestChain: true };
           } else {
-            head = chain.headerById(hexId(key, 'block id'));
+            found = ownRead(() => chain.blockById(id));
           }
-          if (!head) throw new HttpError(404, 'not-found', `no block ${key}`);
-          if (full) throw new HttpError(404, 'pruned', `this node pruned the transactions of block ${key}, ask an archive node`);
-          return send(res, 200, {
-            ...headerToJson(head.header),
-            onBestChain: head.onBestChain,
-            confirmations: head.onBestChain ? chain.tip().height - head.height + 1 : 0,
-            pruned: true,
-          });
-        }
-        return send(res, 200, blockJson(chain, found.block, found.height, found.onBestChain, full));
+          if (!found) {
+            // A pruned block still has its header. Only its transactions are gone.
+            let head: { header: BlockHeader; height: number; onBestChain: boolean; auxpow?: Bytes | null } | undefined;
+            if (id === null) {
+              const header = chain.headerAt(Number(key));
+              if (header) head = { header, height: Number(key), onBestChain: true, auxpow: chain.headerById(blockId(header))?.auxpow };
+            } else {
+              head = chain.headerById(id);
+            }
+            if (!head) throw new HttpError(404, 'not-found', `no block ${key}`);
+            if (full) throw new HttpError(404, 'pruned', `this node pruned the transactions of block ${key}, ask an archive node`);
+            return JSON.stringify({
+              ...headerToJson(head.header),
+              onBestChain: head.onBestChain,
+              confirmations: head.onBestChain ? chain.tip().height - head.height + 1 : 0,
+              settled: head.onBestChain && settled(chain, head.height),
+              settledBy: settledBy(chain, head.height, head.onBestChain),
+              pruned: true,
+              auxpow: auxJson(head.auxpow, blockId(head.header), params.auxChainId),
+            });
+          }
+          return blockText(chain, found.block, found.height, found.onBestChain, full, step);
+        });
       }
 
       if (parts[0] === 'tx' && parts.length === 2) {
-        const found = chain.tx(hexId(parts[1], 'transaction id'));
+        const id = hexId(parts[1], 'transaction id');
+        const found = ownRead(() => chain.tx(id));
         if (!found && chain.lowestBlock() > 0) {
           throw new HttpError(404, 'pruned', `no transaction ${parts[1]} in the blocks this node keeps (from height ${chain.lowestBlock()}), ask an archive node`);
         }
@@ -412,6 +740,9 @@ export function startApi(opts: ApiOptions): Promise<ApiServer> {
           tx: txToJson(params, found.tx),
           height: found.height,
           confirmations: found.confirmations,
+          // A transaction in the mempool is not settled. chain.tx gives a height only on the best chain.
+          settled: found.height !== null && found.confirmations > 0 && settled(chain, found.height),
+          settledBy: found.height !== null && found.confirmations > 0 ? settledBy(chain, found.height, true) : null,
           mempool: found.height === null,
         });
       }
@@ -430,27 +761,27 @@ export function startApi(opts: ApiOptions): Promise<ApiServer> {
 
       if (parts[0] === 'address' && parts[2] === 'txs' && parts.length === 3) {
         const hash = addressParam(params, parts[1]);
-        const limit = intParam(url.searchParams.get('limit'), 'limit', 1, MAX_HISTORY) ?? 50;
-        const before = intParam(url.searchParams.get('before'), 'before', 0, Number.MAX_SAFE_INTEGER);
+        const limit = intParam(query.get('limit'), 'limit', 1, MAX_HISTORY) ?? 50;
+        const before = intParam(query.get('before'), 'before', 0, Number.MAX_SAFE_INTEGER);
         const lowest = chain.lowestBlock();
         if (lowest > 0 && before !== undefined && before <= lowest) {
           throw new HttpError(404, 'pruned', `this node keeps history from height ${lowest} only, ask an archive node`);
         }
-        const rows = chain.history(hash, limit, before);
-        const body: Record<string, unknown> = {
-          address: encodeAddress(params, hash),
-          txs: rows.map((r) => ({ txid: toHex(r.txid), height: r.height, tx: txToJson(params, r.tx) })),
-        };
-        // Older rows may exist on an archive node.
-        if (lowest > 0 && rows.length < limit) body.prunedBelow = lowest;
-        return send(res, 200, body);
+        return longRead(req, res, limit <= SMALL_HISTORY ? 1 : 2, async (step) => {
+          // All rows are read in one piece, so a new block or a reorg between two pieces changes nothing.
+          const rows = ownRead(() => chain.history(hash, limit, before));
+          const txs = await txTexts(rows, (r) => JSON.stringify({ txid: toHex(r.txid), height: r.height, tx: txToJson(params, r.tx) }), step);
+          // Older rows may exist on an archive node.
+          const pruned = lowest > 0 && rows.length < limit ? `,"prunedBelow":${lowest}` : '';
+          return `{"address":${JSON.stringify(encodeAddress(params, hash))},"txs":${txs}${pruned}}`;
+        });
       }
 
       if (path === '/mining/template') {
-        const minerText = url.searchParams.get('miner');
+        const minerText = query.get('miner');
         if (minerText === null) throw new HttpError(400, 'bad-address', 'miner address is required');
         const miner = addressParam(params, minerText);
-        const extraText = url.searchParams.get('extra');
+        const extraText = query.get('extra');
         let extra: Bytes = new Uint8Array(32);
         if (extraText !== null) {
           if (!/^[0-9a-fA-F]{64}$/.test(extraText)) throw new HttpError(400, 'bad-extra', 'extra must be 64 hex digits');
@@ -466,6 +797,10 @@ export function startApi(opts: ApiOptions): Promise<ApiServer> {
           pow: params.pow,
           reward: t.reward.toString(),
           txCount: t.txs.length,
+          // 1 below auxSwitchHeight, the version of a block mined alone from it on.
+          version: t.header.version,
+          // The first timestamp at which this template's difficulty is no longer the required one, or null.
+          difficultyUntil: t.difficultyUntil ?? null,
         });
       }
 
@@ -482,7 +817,17 @@ export function startApi(opts: ApiOptions): Promise<ApiServer> {
       }
 
       if (path === '/peers') {
-        return send(res, 200, { peers: net ? net.peers() : [], known: net ? net.knownAddresses() : [], banned: net ? net.bannedAddresses() : [] });
+        const peers = net ? net.peers() : [];
+        const known = net ? net.knownAddresses() : [];
+        const banned = net ? net.bannedAddresses() : [];
+        if (streamLimitKey(req.socket.remoteAddress) === null) return send(res, 200, { peers, known, banned });
+        // Round 7: a caller that is not loopback sees no inbound peer's address and only the counts
+        // of the known and banned lists.
+        return send(res, 200, {
+          peers: peers.map((p) => (p.direction === 'in' ? { ...p, host: null, port: null, listenPort: null } : p)),
+          knownCount: known.length,
+          bannedCount: banned.length,
+        });
       }
 
       if (path === '/events') return events(req, res);
@@ -497,8 +842,22 @@ export function startApi(opts: ApiOptions): Promise<ApiServer> {
         } catch (e) {
           throw new HttpError(400, 'bad-tx', (e as Error).message);
         }
-        const r = chain.addTx(tx);
-        if (r.status === 'rejected') throw new HttpError(400, r.code, r.message);
+        const id = toHex(txId(tx));
+        const known = badTxs.get(id);
+        if (known) throw new HttpError(400, known.code, known.message);
+        let bad = false;
+        const r = await checks.run(0, streamLimitKey(req.socket.remoteAddress), async () => {
+          const got = chain.addTx(tx);
+          bad = got.status === 'rejected' && PEER_FAULT_TX_CODES.has(got.code);
+          return got;
+        }, () => bad);
+        if (r.status === 'rejected') {
+          if (bad) {
+            if (badTxs.size >= BAD_TXS_KEPT) badTxs.delete(badTxs.keys().next().value!);
+            badTxs.set(id, { code: r.code, message: r.message });
+          }
+          throw new HttpError(400, r.code, r.message);
+        }
         return send(res, 200, { txid: toHex(r.txid) });
       }
 
@@ -512,9 +871,11 @@ export function startApi(opts: ApiOptions): Promise<ApiServer> {
           if (e instanceof HttpError) throw e;
           throw new HttpError(400, 'bad-header', (e as Error).message);
         }
-        const r = chain.submitTemplate(body.templateId, header);
+        // A merge mined block brings its proof as hex. Without the field the call is as before.
+        const auxpow = body.auxpowHex === undefined ? undefined : hexField(body, 'auxpowHex');
+        const r = auxpow === undefined ? chain.submitTemplate(body.templateId, header) : chain.submitTemplate(body.templateId, header, auxpow);
         if (r.status === 'accepted') return send(res, 200, { accepted: true, blockId: toHex(blockId(header)) });
-        const err = acceptError(r);
+        const err = acceptError(r, r.status !== 'weighed' || (chain.ownForkIsFar?.() ?? true));
         return send(res, 400, { accepted: false, error: err.message, code: err.code });
       }
 
@@ -549,6 +910,10 @@ export function startApi(opts: ApiOptions): Promise<ApiServer> {
       }
 
       if (path === '/peers') {
+        // Round 7: only a caller on this machine may make the node dial a host.
+        if (streamLimitKey(req.socket.remoteAddress) !== null) {
+          throw new HttpError(403, 'forbidden', 'peers can only be added from this machine');
+        }
         if (req.headers.origin !== undefined) {
           throw new HttpError(403, 'forbidden', 'peers can only be added from the command line, not from a web page');
         }
@@ -572,33 +937,56 @@ export function startApi(opts: ApiOptions): Promise<ApiServer> {
     throw new HttpError(404, 'not-found', `no route ${method} ${path}`);
   }
 
-  const server = createServer((req, res) => {
-    res.setHeader('access-control-allow-origin', '*');
-    if (req.method === 'OPTIONS') {
-      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname.replace(/\/+$/, '');
-      res.writeHead(204, {
-        'access-control-allow-methods': path === '/peers' ? 'GET' : 'GET, POST',
-        'access-control-allow-headers': 'content-type',
-        'access-control-max-age': '600',
-      });
-      res.end();
-      return;
-    }
-    route(req, res).catch((e: unknown) => {
+  // An answer to a request that failed. It never throws: when even the answer fails, the
+  // connection is closed.
+  function fail(res: ServerResponse, e: unknown): void {
+    try {
       if (res.headersSent) {
         res.destroy();
         return;
       }
+      if (e instanceof HttpError && e.status === 503) res.setHeader('retry-after', '1');
       if (e instanceof HttpError) return send(res, e.status, { error: e.message, code: e.code });
       if (e instanceof ConsensusError) return send(res, 400, { error: e.message, code: e.code });
-      send(res, 500, { error: (e as Error).message, code: 'internal' });
-    });
+      send(res, 500, { error: e instanceof Error ? e.message : 'internal error', code: 'internal' });
+    } catch {
+      try {
+        res.destroy();
+      } catch {
+        // Nothing more can be done for this connection.
+      }
+    }
+  }
+
+  const server = createServer((req, res) => {
+    // Everything a request does in this turn is inside this try, so input from outside can not
+    // throw past it and stop the node. route() is async and its rejection goes to fail as well.
+    try {
+      res.setHeader('access-control-allow-origin', '*');
+      if (req.method === 'OPTIONS') {
+        const target = readTarget(req.url);
+        if (target === null) throw new HttpError(400, 'bad-target', 'the request target is not a plain path');
+        res.writeHead(204, {
+          'access-control-allow-methods': target.path === '/peers' ? 'GET' : 'GET, POST',
+          'access-control-allow-headers': 'content-type',
+          'access-control-max-age': '600',
+        });
+        res.end();
+        return;
+      }
+      route(req, res).catch((e: unknown) => fail(res, e));
+    } catch (e) {
+      fail(res, e);
+    }
   });
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(opts.port, opts.host ?? '127.0.0.1', () => {
       server.off('error', reject);
+      // A failed accept (out of file handles) is an 'error' on the server. With no listener it
+      // would stop the node. It loses one connection, so it is logged and the server goes on.
+      server.on('error', (e: Error) => (opts.log ?? ((l: string) => console.error(l)))(`api-server-error ${e.message}`));
       resolve({
         port: (server.address() as AddressInfo).port,
         close: () =>

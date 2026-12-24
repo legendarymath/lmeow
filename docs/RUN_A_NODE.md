@@ -27,6 +27,19 @@ curl http://127.0.0.1:9332/status
 
 `height` is the block it has reached. `peers` is how many other nodes it is connected to. `genesisId` must be `2ea72e48792e1389539f88cc6e7eb2708ed12c548847692d7a0d04cc71ed227e`.
 
+## Update a node from before block 1380
+
+The rules of the main network changed at block 1380. A node from before the change refuses that block and stops at block 1379. Stop the node with Ctrl+C, then run this in the `lmeow` folder:
+
+```
+git pull
+npm ci
+```
+
+Start the node again with the command you used before. It keeps its data folder and goes on from block 1379. `auxSwitchHeight` in `/status` must be 1380.
+
+In one case the new node refuses to start. If you mined on the old node by yourself, its folder can hold old blocks at height 1380 or above. The node then prints `node failed to start`, says that the data folder holds blocks of the old rules, and ends with `Start this node with a fresh data folder.` Rename the folder `data/main` and start the node again. It downloads the chain from the seed nodes. The old blocks and their rewards are not part of the network's chain.
+
 ## Let other nodes reach yours
 
 Out of the box a node only connects outward. To also accept connections, listen on every network card and open port 9333 in your firewall or router:

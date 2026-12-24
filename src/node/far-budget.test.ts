@@ -429,7 +429,10 @@ test('A: the ban comes once the wasted time reaches farPasses passes, and lasts 
   const peers: Awaited<ReturnType<typeof rawPeer>>[] = [];
   try {
     for (let i = 0; i < 10; i++) peers.push(await rawPeer(an.p2p.port, 45, fork));
-    await waitFor(() => an.lines.some((l) => l.includes('far fork again')), 30_000, 'the ban');
+    await waitFor(() => an.lines.some((l) => l.includes('far fork again')), 30_000, 'the ban').catch((e: Error) => {
+      // A time out here explains itself with the node's own lines.
+      throw new Error(`${e.message}\n${an.text()}`);
+    });
     const dropped = an.lines.find((l) => l.includes('far fork again'))!;
     const spent = Number(/([\d.]+) ms spent/.exec(dropped)![1]);
     const longest = Number(/longest pass ([\d.]+) ms/.exec(dropped)![1]);

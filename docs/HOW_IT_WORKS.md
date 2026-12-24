@@ -37,6 +37,7 @@ LMEOW keeps accounts, like a bank ledger. Each address has a balance and a count
 
 - A block is found about once a minute.
 - The puzzle is Scrypt with N 1024, r 1 and p 1. Those are Dogecoin's and Litecoin's settings, and the 80 byte work header has the layout their mining machines expect. So the same machines and the same pool software work here.
+- Since block 1380 a block can also be merge mined. The work is then done on a block of another Scrypt chain, such as Litecoin, and the LMEOW block carries a proof of it in Dogecoin's format. LMEOW's chain id is 77. Mining LMEOW alone stays valid. [Mine LMEOW](MINING.md#merged-mining) has the facts for pools.
 - A block may hold up to 4,000,000 bytes of transfers. A node fills its own blocks to 1,000,000 bytes unless its operator raises that.
 - There is no special reward transfer. The block names the miner's address, and the reward and the fees are credited to it when the block is applied.
 - The best chain is the one with the most work, within the limits in the section on rewriting below.
@@ -52,9 +53,11 @@ The difficulty changes after every block. The rule is Dogecoin's, known as DigiS
 3. Keep the result between 45 and 90 seconds.
 4. Scale the difficulty by 60 divided by that result.
 
-One slow block can lower the difficulty by a third at most. One fast block can raise it by about 13% at most. A block time between 53 and 67 seconds changes nothing.
+One slow block can lower the next difficulty by a third at most. One fast block can raise it by about 13% at most. A block time between 53 and 67 seconds changes nothing.
 
-There is one difference from Dogecoin, and it is on purpose. Dogecoin measures the last block against the block before it. LMEOW measures it against the highest timestamp in the last 90 blocks. With honest clocks both give the same number. The difference only shows when a miner stamps one block ahead and the next one back to pull the difficulty down. That trick does not work here.
+This rule has one difference from Dogecoin's, and it is on purpose. Dogecoin measures the last block against the block before it. LMEOW measures it against the highest timestamp in the last 90 blocks. With honest clocks both give the same number. The difference only shows when a miner stamps one block ahead and the next one back to pull the difficulty down. That trick does not work here.
+
+**The stall guard.** Since block 1380 the difficulty also falls while the chain waits for a block. It halves once a new block's timestamp is 16 minutes past that same highest timestamp, and it halves again for every 6 minutes after that. The next blocks start from the lower difficulty and climb by the rule above.
 
 On the main network the difficulty never goes below 1,000,000.
 
@@ -71,13 +74,13 @@ On the main network the difficulty never goes below 1,000,000.
 
 A young chain has little mining power behind it, so an attacker could try to rent more and rewrite history. LMEOW has three guards.
 
-**1. The rewrite limit.** A node refuses to undo more than 10 blocks of its best chain, unless the new branch has at least twice the work of the blocks it replaces. A shallow race is won by the most work, as on any chain. A deep rewrite needs about two thirds of all mining power, where other chains fall at one half.
+**1. The rewrite limit.** A node refuses to undo more than 10 blocks of its best chain, unless the new branch has at least twice the work of the blocks it replaces. A shallow race is won by the most work, as on any chain. A deep rewrite needs about two thirds of all mining power, where other chains fall at one half. Since block 1380 the limit holds only when the replaced blocks also carry more than 8.75 times the work of the hardest recent block. At a steady difficulty 11 blocks always do. After a stall or a fast climb it can take more blocks.
 
 **2. Signed checkpoints, for the first 259,200 blocks.** That is about 180 days. Every 10 blocks, once 2 more blocks are on top, the checkpoint signer signs the block. Nodes never move to a chain that leaves a signed block out.
 
-What the checkpoint key can do: pin history. What it cannot do: make coins, spend anyone's coins, change a rule, or make a node undo more than 10 blocks.
+What the checkpoint key can do: pin history. What it cannot do: make coins, spend anyone's coins, change a rule, or make a node break the rewrite limit.
 
-What a thief with that key could do: with mining power of their own, pick which of two competing histories wins inside the newest 10 blocks. Without mining power, stall the chain by signing a block that does not exist. Both end when the key is replaced, which needs a master key that is kept offline. Its public half is in `params.ts`.
+What a thief with that key could do: with mining power of their own, pick which of two competing histories wins among the blocks the rewrite limit does not cover yet. Without mining power, stall the chain by signing a block that does not exist. Both end when the key is replaced, which needs a master key that is kept offline. Its public half is in `params.ts`.
 
 After block 259,200 no signed checkpoint counts. The chain then stands on mining and the rewrite limit alone.
 

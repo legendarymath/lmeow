@@ -93,7 +93,13 @@ async function rawPeer(chain: ChainState, p2p: P2P) {
   const sock = tcpConnect({ host: '127.0.0.1', port: p2p.port });
   const closed = new Promise<void>((resolve) => sock.on('close', () => resolve()));
   sock.on('error', () => {});
-  sock.resume();
+  // Since round 8c the node reads a transfer only as the answer to its getdata, so the
+  // peer keeps what the node sends and offers each transfer with an inv first.
+  let heard = '';
+  sock.setEncoding('utf8');
+  sock.on('data', (c: string) => {
+    heard += c;
+  });
   const hello = { type: 'hello', magic: chain.params.magic, version: 1, height: 0, tipId: '00'.repeat(32), listenPort: 0, nodeId: 'raw' };
   sock.write(JSON.stringify(hello) + '\n');
   await waitFor(() => p2p.peers().length === 1, 2000, 'raw peer ready');
@@ -101,6 +107,9 @@ async function rawPeer(chain: ChainState, p2p: P2P) {
     closed,
     async sendTx(tx: Tx): Promise<string> {
       const before = txResults.length;
+      const id = toHex(txId(tx));
+      sock.write(JSON.stringify({ type: 'inv', blockIds: [], txIds: [id] }) + '\n');
+      await waitFor(() => heard.includes(`"type":"getdata","blockIds":[],"txIds":["${id}"`), 2000, 'the getdata');
       sock.write(JSON.stringify({ type: 'tx', hex: toHex(serializeTx(tx)) }) + '\n');
       await waitFor(() => txResults.length > before, 2000, 'tx handled');
       return codeOf(txResults[before]);

@@ -3,6 +3,8 @@
 // Run: node src/checker/export.ts <outdir> [--sigs none|mldsa|both] [chain names]
 // Random chains: node src/checker/export.ts <outdir> --fuzz <seed> <count> [--sigs none|mldsa|both] [--pairs]
 // (--pairs: the rule pair family of fuzz.ts instead of the usual broken blocks)
+// Merged mining (protocol 2): node src/checker/export.ts <outdir> --aux [chain names]
+// writes the chains of AUX_CHAINS, and --fuzz ... --aux the random chains with a switch height.
 // Every byte is fixed by the seeds below, so two runs write the same files.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -11,22 +13,27 @@ import { slh_dsa_shake_192s } from '@noble/post-quantum/slh-dsa.js';
 import type { Block, BlockHeader, Bytes, Params, Tx, WalletKey } from '../core/index.ts';
 import {
   COIN,
+  MAX_AUXPOW_BYTES,
   Writer,
+  auxEraAt,
+  auxVersion,
   backupEraAt,
   backupKeyHash,
   blockId,
   devSecretKeys,
   equal,
   everydayKeyHash,
+  expectedIndex,
   founderKeys,
   getParams,
   medianTimePast,
   merkleRoot,
-  nextDifficulty,
-  parseBlock,
+  parseAuxPow,
   powHashOfWorkHeader,
   powMeetsTarget,
+  requiredDifficulty,
   serializeBlock,
+  soloVersion,
   tagged,
   txId,
   txSigningHash,
@@ -34,10 +41,12 @@ import {
   walletKeyFromSeed,
   workHeader,
 } from '../core/index.ts';
-import { CODES, KIND, STATUS, U64_MAX, codeName, encodeApply, encodeFrame, encodeInit } from './protocol.ts';
+import { ALL_CODES, CODES, KIND, STATUS, U64_MAX, codeName, encodeApply, encodeFrame, encodeInit } from './protocol.ts';
 import type { Answer, SigsInside } from './reference.ts';
 import { MAX_PAYLOAD, Reference, encodeAnswer, runStream } from './reference.ts';
 import { osslVerifyEntry } from './verify-openssl.ts';
+import type { AuxBuildOptions } from './testkit.ts';
+import { craftProof, frameBytes, proofFor } from './testkit.ts';
 
 // ---- fixed randomness ----
 
@@ -114,6 +123,22 @@ interface BlockOpts {
   pre?: (h: BlockHeader) => BlockHeader;
   post?: (h: BlockHeader) => BlockHeader;
   grind?: boolean;
+  // A merge mined block: version auxVersion, nonce 0 and a proof built for the header after pre.
+  aux?: AuxBuildOptions | true;
+}
+
+// What a test sees of every APPLY a stream sends through submit: the block bytes, the clock,
+// the headers the block is judged on and the answer. Off unless a test sets it.
+export interface ApplyTrace {
+  params: Params;
+  bytes: Bytes;
+  now: bigint;
+  prev: BlockHeader[];
+  answer: Answer;
+}
+let applyTrace: ((t: ApplyTrace) => void) | null = null;
+export function setApplyTrace(f: ((t: ApplyTrace) => void) | null): void {
+  applyTrace = f;
 }
 
 const hex = (b: Bytes) => Buffer.from(b).toString('hex');
@@ -167,6 +192,8 @@ export class Stream {
   }
 
   init(): void {
+    // Protocol 2 starts as the host does: HELLO first.
+    if (this.params.auxSwitchHeight !== null && this.send(KIND.HELLO).status !== STATUS.OK) throw new Error('HELLO failed');
     const a = this.send(KIND.INIT, encodeInit(this.params));
     if (a.status !== STATUS.OK) throw new Error('INIT failed');
   }
@@ -249,18 +276,27 @@ export class Stream {
     const parent = prev[prev.length - 1];
     const mtp = medianTimePast(this.params, prev);
     const ts = o.timestamp ?? Math.max(parent.timestamp + (o.dt ?? 1 + this.rng.int(12)), mtp + 1);
+    const height = parent.height + 1;
+    // The version by height and the guard's difficulty for the block's own stamp. Without a
+    // switch height these are 1 and nextDifficulty, as before.
     let header: BlockHeader = {
-      version: 1,
-      height: parent.height + 1,
+      version: o.aux ? auxVersion(this.params) : auxEraAt(this.params, height) ? soloVersion(this.params) : 1,
+      height,
       prevId: blockId(parent),
       txRoot: merkleRoot(txs.map((tx) => txId(tx))),
       timestamp: ts,
-      difficulty: nextDifficulty(this.params, prev),
+      difficulty: requiredDifficulty(this.params, prev, height, ts),
       miner: o.miner ?? this.rng.bytes(32),
       extra: o.extra ?? this.rng.bytes(32),
       nonce: 0n,
     };
     if (o.pre) header = o.pre(header);
+    if (o.aux) {
+      // The work is the parent's. The proof commits to the header as it stands now.
+      const auxpow = proofFor(this.params, header, o.aux === true ? {} : o.aux);
+      if (o.post) header = o.post(header);
+      return { header, txs, auxpow };
+    }
     if (o.grind !== false) header = grind(this.params, header);
     if (o.post) header = o.post(header);
     return { header, txs };
@@ -274,7 +310,7 @@ export class Stream {
     let answers: number[] = [];
     let powHash: Bytes = new Uint8Array(32);
     try {
-      const parsed = parseBlock(bytes);
+      const parsed = this.ref.parse(bytes);
       answers = this.ref.trueAnswers(parsed);
       // Cross check: Node's built in OpenSSL must give the same answers as the node's own library.
       const entries = this.ref.prepareEntries(parsed);
@@ -285,7 +321,7 @@ export class Stream {
       });
       if (this.params.pow === 'scrypt') {
         try {
-          powHash = powHashOfWorkHeader(this.params, workHeader(parsed.header));
+          powHash = powHashOfWorkHeader(this.params, parsed.auxpow ? parseAuxPow(parsed.auxpow).parentHeader : workHeader(parsed.header));
         } catch {
           // No work header: the block is refused before the proof of work is read.
         }
@@ -296,7 +332,9 @@ export class Stream {
     if (o.powHash) powHash = o.powHash;
     if (o.answers) answers = o.answers;
     const now = o.now ?? (this.nowFlip++ % 2 === 0 ? NOW_REPLAY : BigInt(block.header.timestamp));
+    const prev = applyTrace ? this.ref.headers() : [];
     const a = this.send(KIND.APPLY, encodeApply(now, powHash, answers, bytes));
+    if (applyTrace) applyTrace({ params: this.params, bytes, now, prev, answer: a });
     if (a.status === STATUS.OK) for (const tx of block.txs) this.txTypes.set(tx.type, (this.txTypes.get(tx.type) ?? 0) + 1);
     return a;
   }
@@ -904,7 +942,7 @@ export function chainBad(): Stream {
     s.send(KIND.APPLY, encodeApply(NOW_REPLAY, new Uint8Array(32), [], new Uint8Array(0))); // no block at all: bad-block
     s.send(KIND.PREPARE, new Uint8Array(0));
     s.status();
-    s.submit(parseBlock(b));
+    s.submit(s.ref.parse(b));
   }
   {
     const key = testKey('bad-user');
@@ -1107,6 +1145,442 @@ export function chainSigs(): Stream {
 
 export const SIG_CHAINS: Record<string, () => Stream> = { sigs: chainSigs };
 
+// ---- merged mining and the guard (protocol 2) ----
+// Every case is strict: a case that does not get its code stops the export.
+
+export function auxNet(S: number, change: Partial<Params> = {}): Params {
+  return variant(regtest, { auxSwitchHeight: S, ...change });
+}
+
+function strict(s: Stream, label: string, code: string, block: Block | null, o: { bytes?: Bytes; now?: bigint; txIndex?: number } = {}): void {
+  // Raw bytes come without a block to read the clock from, so they are judged as in replay.
+  if (!s.expectRefuse(label, code, block, { ...o, now: o.now ?? (block ? undefined : NOW_REPLAY) })) throw new Error(`${label}: ${s.notes[s.notes.length - 1]}`);
+}
+
+function accept(s: Stream, label: string, block: Block): Answer {
+  const a = s.submit(block);
+  const ok = a.status === STATUS.OK;
+  s.notes.push(`${ok ? 'ok  ' : 'MISS'} ${label}: wanted OK, got ${ok ? 'OK' : a.status === STATUS.REFUSE ? codeName(a.payload[0]) : `status ${a.status}`}`);
+  if (!ok) throw new Error(`${label}: ${s.notes[s.notes.length - 1]}`);
+  return a;
+}
+
+// Trees of other sizes, other tree nonces and other parents, so proofs differ in shape.
+export function auxShape(rng: Rng): AuxBuildOptions {
+  return {
+    treeHeight: rng.pick([0, 1, 2, 3, 5, 8]),
+    treeNonce: rng.int(2 ** 31) * 2 + rng.int(2),
+    coinbaseBranchLength: rng.pick([0, 1, 2, 4, 10]),
+    parentVersion: rng.pick([0x2000_0000, 0x2000_0002, 0x0000_0002, 0x3fff_0000]),
+    tag: hex(rng.bytes(4)),
+  };
+}
+
+// The highest stamp among the headers the guard reads for the next block.
+export function guardTop(params: Params, prev: BlockHeader[]): number {
+  const n = Math.min(params.difficultyWindow, prev.length - 1);
+  return Math.max(...prev.slice(prev.length - 1 - n).map((h) => h.timestamp));
+}
+
+const reportCodes = (s: Stream): string[] => {
+  const seen = new Set(s.codes.keys());
+  const all = Object.keys(ALL_CODES);
+  return [`codes triggered (${seen.size} of ${all.length}):`, `  ${[...seen].sort().join(', ')}`, `codes not triggered: ${all.filter((c) => !seen.has(c)).join(', ') || 'none'}`];
+};
+
+// Across the switch height: version 1 blocks, then blocks mined alone and merge mined blocks with
+// transactions, UNDO back below the switch and a new branch, one block off and on again, and the
+// same block id with a second valid proof.
+export function chainAuxSwitch(): Stream {
+  const S = 10;
+  const params = auxNet(S);
+  const s = new Stream(params, 'aux_switch');
+  s.init();
+  const users = Array.from({ length: 4 }, (_, i) => testKey(`aux-user-${i}`));
+  const busy = (): Draft => {
+    const d = s.draft();
+    if (s.ref.height < 3 || s.rng.int(2) === 0) s.release(d, s.rng.pick(users).address, BigInt(100 + s.rng.int(100)) * 1_000_000n);
+    for (const u of users) {
+      const bal = s.balance(d, u.address);
+      if (bal > 1_000_000n && s.rng.int(3) === 0) s.pay(d, u, s.rng.bytes(32), bal / 5n, 2000n, memo(s.rng));
+    }
+    return d;
+  };
+  // Merge mined every other block from the switch height on, mined alone otherwise.
+  const step = (merged: boolean): Block => s.commit(busy(), { miner: s.rng.pick(users).address, aux: merged ? auxShape(s.rng) : undefined });
+  while (s.ref.height + 1 < S + 4) step(s.ref.height + 1 >= S && s.rng.int(2) === 0);
+  s.status();
+  // Back below the switch height, then a new branch across it.
+  for (let i = 0; i < 6; i++) if (s.undo().status !== STATUS.OK) throw new Error('undo failed');
+  s.status();
+  while (s.ref.height + 1 < S + 14) step(s.ref.height + 1 >= S && (s.ref.height + 1) % 2 === 0);
+  s.status();
+  // The same merge mined block off and on, then with a second valid proof: the same id and D.
+  const last = step(true);
+  const first = s.status();
+  s.undo();
+  s.submit(last);
+  const again = s.status();
+  if (Buffer.compare(Buffer.from(first.payload), Buffer.from(again.payload)) !== 0) throw new Error('the same block gave another tip');
+  s.undo();
+  const other: Block = { header: last.header, txs: last.txs, auxpow: proofFor(params, last.header, { tag: 'a second proof', treeHeight: 4 }) };
+  accept(s, 'the same block id with a second valid proof', other);
+  const third = s.status();
+  if (Buffer.compare(Buffer.from(first.payload), Buffer.from(third.payload)) !== 0) throw new Error('a second proof gave another tip or D');
+  s.notes.push('ok   a second valid proof for one block id gives the same tip and D');
+  for (let i = 0; i < 4; i++) step(i % 2 === 0);
+  s.status();
+  return s;
+}
+
+// Every refusal code of the rule, each as the first fault of its block, below the switch height,
+// at it and above it, plus the attacks of docs/design/MERGED_MINING.md section 9.
+export function chainAuxRefused(): Stream {
+  const S = 8;
+  const params = auxNet(S);
+  const s = new Stream(params, 'aux_refused');
+  s.init();
+  const reserveAddr = founderKeys(params).reserveAddress;
+  const A = testKey('aux-refused-A');
+  const B = testKey('aux-refused-B');
+  {
+    const d = s.draft();
+    s.release(d, A.address, 1_000_000n * 1000n);
+    s.release(d, B.address, 1_000_000n * 1000n);
+    s.commit(d);
+  }
+  {
+    const d = s.draft();
+    s.pay(d, A, B.address, 100n * COIN, 1000n); // stores A's key
+    s.commit(d);
+  }
+  while (s.ref.height + 1 < S - 1) s.commit(s.draft());
+  const rnd = (n: number) => s.rng.bytes(n);
+  const okTx = () => s.pay(s.draft(), B, A.address, 5n * COIN, 1000n, utf8('ok'), { add: false });
+  const bytesWith = (b: Block, proof: Bytes | null) => frameBytes(b.header, proof, b.txs);
+  // Version, frame and body offsets of a block's bytes.
+  const frameAt = 172;
+
+  // ---- below the switch height (the next block is S - 1) ----
+  strict(s, 'version 0x004D0001 below the switch', 'bad-version', s.block([], { pre: (h) => ({ ...h, version: soloVersion(params) }) }));
+  strict(s, 'version 0x004D0101 with a valid proof below the switch', 'bad-version', s.block([], { aux: true }));
+  strict(s, 'version 0x101 with a proof below the switch', 'bad-version', s.block([], { aux: true, pre: (h) => ({ ...h, version: 0x101 }) }));
+  strict(s, 'version 0x100 with proof bytes that are no proof below the switch', 'bad-version', null, { bytes: bytesWith(s.block([], { grind: false, pre: (h) => ({ ...h, version: 0x100 }) }), rnd(200)) });
+  strict(s, 'version 2 below the switch', 'bad-version', s.block([], { pre: (h) => ({ ...h, version: 2 }) }));
+  strict(s, 'version 0x101 in the layout of launch day: no frame', 'bad-block', null, { bytes: bytesWith(s.block([], { grind: false, pre: (h) => ({ ...h, version: 0x101 }) }), null) });
+  // The transaction count 1 reads as a frame of one byte, then the body is short.
+  strict(s, 'version 0xffffffff in the layout of launch day, one transaction', 'trailing-bytes', null, { bytes: bytesWith(s.block([okTx()], { grind: false, pre: (h) => ({ ...h, version: 0xffff_ffff }) }), null) });
+  s.commit(s.draft());
+  s.status();
+
+  // ---- at the switch height (the next block is S) ----
+  strict(s, 'version 1 at the switch height', 'late-legacy-block', s.block([], { pre: (h) => ({ ...h, version: 1 }) }));
+  strict(s, 'version 1 with a transaction at the switch height', 'late-legacy-block', s.block([okTx()], { pre: (h) => ({ ...h, version: 1 }) }));
+  for (const v of [0x004d_0002, 0x004e_0001, 0x0001_0001, 0x2000_0001, 0x004d_0000, 0x0000_0002]) {
+    strict(s, `version 0x${v.toString(16)} at the switch height`, 'bad-chain-id', s.block([], { pre: (h) => ({ ...h, version: v }) }));
+  }
+  for (const v of [0x004e_0101, 0x0000_0101, 0x004d_0103, 0x004d_0100, 0xffff_ffff]) {
+    strict(s, `version 0x${v.toString(16)} with a proof at the switch height`, 'bad-chain-id', s.block([], { aux: true, pre: (h) => ({ ...h, version: v }) }));
+  }
+  strict(s, 'merge mined, timestamp 2^32', 'time-over-u32', null, { bytes: bytesWith(s.block([], { grind: false, timestamp: 2 ** 32, pre: (h) => ({ ...h, version: auxVersion(params) }) }), rnd(120)) });
+  strict(s, 'merge mined, nonce 2^32', 'nonce-over-u32', s.block([], { aux: true, pre: (h) => ({ ...h, nonce: 2n ** 32n }) }));
+  strict(s, 'merge mined, nonce 1', 'bad-nonce', s.block([], { aux: true, pre: (h) => ({ ...h, nonce: 1n }) }));
+  strict(s, 'merge mined, nonce 2^32 - 1 and a bad proof', 'bad-nonce', null, { bytes: bytesWith(s.block([], { grind: false, pre: (h) => ({ ...h, version: auxVersion(params), nonce: 2n ** 32n - 1n }) }), rnd(90)) });
+  // Header faults come before any fault of the proof.
+  const junkProof = (pre: (h: BlockHeader) => BlockHeader, o: { timestamp?: number } = {}) =>
+    bytesWith(s.block([], { grind: false, timestamp: o.timestamp, pre: (h) => pre({ ...h, version: auxVersion(params) }) }), rnd(150));
+  strict(s, 'merge mined, height skips one, proof bytes that are no proof', 'bad-height', null, { bytes: junkProof((h) => ({ ...h, height: h.height + 1 })) });
+  strict(s, 'merge mined, wrong parent, proof bytes that are no proof', 'bad-prev', null, { bytes: junkProof((h) => ({ ...h, prevId: rnd(32) })) });
+  strict(s, 'merge mined, time at the median, proof bytes that are no proof', 'time-too-old', null, { bytes: junkProof((h) => h, { timestamp: medianTimePast(params, s.ref.headers()) }) });
+  {
+    const parent = s.ref.headers().at(-1)!;
+    const now = parent.timestamp + 10;
+    strict(s, 'merge mined, time too far ahead', 'time-too-new', s.block([], { aux: true, timestamp: now + params.futureTimeLimit + 1 }), { now: BigInt(now) });
+  }
+  strict(s, 'merge mined, difficulty one too high, proof bytes that are no proof', 'bad-difficulty', null, { bytes: junkProof((h) => ({ ...h, difficulty: h.difficulty + 1n })) });
+  strict(s, 'merge mined, difficulty one too low, with a proof that meets it', 'bad-difficulty', s.block([], { aux: true, pre: (h) => ({ ...h, difficulty: h.difficulty - 1n }) }));
+  // The frame.
+  {
+    const b = s.block([], { aux: true });
+    const good = serializeBlock(b);
+    const n = b.auxpow!.length;
+    const view = (x: Uint8Array) => new DataView(x.buffer, x.byteOffset, x.byteLength);
+    const zero = good.slice();
+    view(zero).setUint32(frameAt, 0, true);
+    strict(s, 'frame length 0', 'bad-block', null, { bytes: zero });
+    const big = good.slice();
+    view(big).setUint32(frameAt, MAX_AUXPOW_BYTES + 1, true);
+    strict(s, `frame length ${MAX_AUXPOW_BYTES + 1}`, 'bad-block', null, { bytes: big });
+    const past = good.slice();
+    view(past).setUint32(frameAt, good.length - frameAt - 4 - 3, true);
+    strict(s, 'a frame that leaves no room for the transaction count', 'bad-block', null, { bytes: past });
+    const count = good.slice();
+    view(count).setUint32(frameAt + 4 + n, 3, true);
+    strict(s, 'transaction count 3 after the proof', 'bad-block', null, { bytes: count });
+    const longer = new Uint8Array(good.length + 1);
+    longer.set(good);
+    strict(s, 'one byte after the body of a merge mined block', 'trailing-bytes', null, { bytes: longer });
+    const withTx = serializeBlock(s.block([okTx()], { aux: true }));
+    strict(s, 'a merge mined block cut inside its transaction', 'bad-encoding', null, { bytes: withTx.slice(0, withTx.length - 7) });
+    const shortProof = bytesWith(b, b.auxpow!.slice(0, n - 1));
+    strict(s, 'the proof one byte short, the frame fits it', 'bad-auxpow', null, { bytes: shortProof });
+    const padded = new Uint8Array(n + 1);
+    padded.set(b.auxpow!);
+    strict(s, 'one byte after the proof, the frame fits it', 'bad-auxpow', null, { bytes: bytesWith(b, padded) });
+  }
+  // The proof (section 9).
+  {
+    const b = s.block([], { aux: true });
+    const twin = s.block([], { aux: true });
+    strict(s, 'the valid proof of another block id', 'bad-auxpow', null, { bytes: bytesWith(b, twin.auxpow!) });
+    const a = parseAuxPow(b.auxpow!);
+    const t = parseAuxPow(twin.auxpow!);
+    // The parent header of another valid proof, with this block's own coinbase and branches.
+    const swapped = b.auxpow!.slice();
+    swapped.set(t.parentHeader, swapped.length - 80);
+    strict(s, 'the parent header of another valid proof', 'bad-auxpow', null, { bytes: bytesWith(b, swapped) });
+    strict(s, 'a proof built for chain id 98', 'bad-auxpow', { ...b, auxpow: proofFor(params, b.header, { chainId: 98 }) });
+    strict(s, 'a parent with our chain id 77', 'bad-auxpow', { ...b, auxpow: proofFor(params, b.header, { parentVersion: (77 << 16) | 2 }) });
+    strict(s, 'proof bytes that are no proof', 'bad-auxpow', null, { bytes: bytesWith(b, rnd(300)) });
+    // nIndex sits after the coinbase, hashBlock and the coinbase branch.
+    const idxAt = a.coinbase.length + 32 + 1 + 32 * a.coinbaseBranch.length;
+    const notGen = b.auxpow!.slice();
+    new DataView(notGen.buffer).setUint32(idxAt, 1, true);
+    strict(s, 'nIndex 1: not a generate', 'bad-auxpow', null, { bytes: bytesWith(b, notGen) });
+    const branch = b.auxpow!.slice();
+    branch[idxAt + 4 + 1 + 5] ^= 1;
+    strict(s, 'one bit of the chain branch', 'bad-auxpow', null, { bytes: bytesWith(b, branch) });
+    const root = b.auxpow!.slice();
+    root[root.length - 80 + 40] ^= 1;
+    strict(s, 'one bit of the parent merkle root', 'bad-auxpow', null, { bytes: bytesWith(b, root) });
+    const mark = (r: Bytes) => Uint8Array.of(0xfa, 0xbe, 0x6d, 0x6d, ...r);
+    const tail = (size: number, nonce: number) => new Writer().u32(size).u32(nonce).finish();
+    strict(s, 'the mark twice in the coinbase', 'bad-auxpow', { ...b, auxpow: craftProof(params, b.header, { script: (r, size, nonce) => Uint8Array.of(...mark(r), ...tail(size, nonce), ...mark(r)) }) });
+    strict(s, 'no mark, the root at byte 1 as in Dogecoin initAuxPow', 'bad-auxpow', { ...b, auxpow: craftProof(params, b.header, { script: (r, size, nonce) => Uint8Array.of(0x01, ...r, ...tail(size, nonce)) }) });
+    strict(s, 'the mark two bytes before the root', 'bad-auxpow', { ...b, auxpow: craftProof(params, b.header, { script: (r, size, nonce) => Uint8Array.of(0xfa, 0xbe, 0x6d, 0x6d, 0, 0, ...r, ...tail(size, nonce)) }) });
+    strict(s, 'the tree size does not fit the branch', 'bad-auxpow', { ...b, auxpow: craftProof(params, b.header, { script: (r, _size, nonce) => Uint8Array.of(...mark(r), ...tail(8, nonce)) }) });
+    strict(s, 'only 7 bytes after the root', 'bad-auxpow', { ...b, auxpow: craftProof(params, b.header, { script: (r, size) => Uint8Array.of(...mark(r), ...tail(size, 0).slice(0, 7)) }) });
+    strict(s, 'the chain index is not the expected slot', 'bad-auxpow', { ...b, auxpow: craftProof(params, b.header, { treeHeight: 3, chainIndex: (expectedIndex(7, params.auxChainId, 3) + 1) % 8 }) });
+    strict(s, 'parent coinbase input 0 spends a real output', 'bad-auxpow', { ...b, auxpow: craftProof(params, b.header, { prevout: Uint8Array.of(...rnd(32), 0, 0, 0, 0) }) });
+    strict(s, 'parent coinbase in the witness form', 'bad-auxpow', { ...b, auxpow: craftProof(params, b.header, { witness: true }) });
+    strict(s, 'a chain branch of 31 hashes', 'bad-auxpow', { ...b, auxpow: craftProof(params, b.header, { treeHeight: 31 }) });
+    accept(s, 'a hand made proof with the mark, as a pool writes it', { ...b, auxpow: craftProof(params, b.header) });
+    s.undo();
+    strict(s, 'a parent header that misses the target', 'bad-pow', { ...b, auxpow: proofFor(params, b.header, { weak: true }) });
+    // A proof fault never condemns the id: the same block with a good proof is applied.
+    accept(s, 'the same block id after bad-auxpow and bad-pow, now with a good proof', b);
+  }
+  strict(s, 'mined alone above the switch height, work that misses the target', 'bad-pow', (() => {
+    const b = s.block([], { grind: false });
+    for (let n = 0n; ; n++) {
+      const h = { ...b.header, nonce: n };
+      if (!powMeetsTarget(powHashOfWorkHeader(params, workHeader(h)), h.difficulty)) return { header: h, txs: [] };
+    }
+  })());
+  // Body and ledger rules on merge mined blocks.
+  strict(s, 'merge mined, wrong transaction root', 'bad-txroot', s.block([okTx()], { aux: true, pre: (h) => ({ ...h, txRoot: rnd(32) }) }));
+  {
+    const tx = okTx();
+    strict(s, 'merge mined, the same transaction twice', 'duplicate-tx', s.block([tx, tx], { aux: true }));
+  }
+  strict(s, 'merge mined, the reserve as miner', 'miner-is-reserve', s.block([okTx()], { aux: true, miner: reserveAddr }));
+  {
+    const d = s.draft();
+    const first = s.pay(d, B, A.address, 5n * COIN, 1000n, utf8('first'));
+    const bad = s.pay(d, A, B.address, COIN, 1000n, new Uint8Array(0), { add: false });
+    bad.signature = bad.signature.slice();
+    bad.signature[77] ^= 1;
+    strict(s, 'merge mined, a damaged signature at transaction 1', 'bad-signature', s.block([first, bad], { aux: true }), { txIndex: 1 });
+  }
+  {
+    const d = s.draft();
+    s.pay(d, B, A.address, 5n * COIN, 1000n, utf8('aux pay'));
+    s.commit(d, { aux: true });
+  }
+  s.commit(s.draft());
+  s.status();
+  // An UNDO back below the switch height, and the codes of both sides again on the way up.
+  while (s.ref.height >= S - 1) s.undo();
+  strict(s, 'after UNDO below the switch: version 0x004D0001', 'bad-version', s.block([], { pre: (h) => ({ ...h, version: soloVersion(params) }) }));
+  s.commit(s.draft());
+  strict(s, 'after UNDO at the switch: version 1', 'late-legacy-block', s.block([], { pre: (h) => ({ ...h, version: 1 }) }));
+  s.commit(s.draft(), { aux: true });
+  s.status();
+  return Object.assign(s, { report: reportCodes(s) });
+}
+
+// The guard: blocks stamped one second before, at and one second after a halving border, with the
+// right difficulty and with the one of the other side, mined alone and merge mined. Below the
+// switch height a long silence changes nothing.
+export function chainAuxGuard(): Stream {
+  const S = 6;
+  const params = auxNet(S);
+  const T = params.targetBlockTime;
+  const s = new Stream(params, 'aux_guard');
+  s.init();
+  // Blocks one target time apart keep the difficulty where it is, so the halvings stay above the minimum.
+  while (s.ref.height + 1 < S - 1) s.commit(s.draft(), { dt: T });
+  const need = (ts: number) => requiredDifficulty(params, s.ref.headers(), s.ref.height + 1, ts);
+  {
+    // Height S - 1: a 40 T silence. The cut value is what the guard would give at the switch height.
+    const ts = guardTop(params, s.ref.headers()) + 40 * T;
+    const cut = requiredDifficulty(auxNet(1), s.ref.headers(), s.ref.height + 1, ts);
+    if (cut === need(ts)) throw new Error('the guard test needs a cut value that differs');
+    strict(s, 'below the switch, a 40 T silence with the cut difficulty', 'bad-difficulty', s.block([], { timestamp: ts, pre: (h) => ({ ...h, difficulty: cut }) }));
+    accept(s, 'below the switch, a 40 T silence with the base difficulty', s.block([], { timestamp: ts }));
+  }
+  for (let i = 0; i < 4; i++) s.commit(s.draft(), { dt: T, aux: i % 2 === 1 ? true : undefined });
+  s.status();
+  const at = (ts: number, d: bigint, aux: boolean) => s.block([], { timestamp: ts, aux: aux ? true : undefined, pre: (h) => ({ ...h, difficulty: d }) });
+  const borders: [number, string][] = [
+    [16 * T, 'the first halving'],
+    [22 * T, 'the second halving'],
+    [28 * T, 'the third halving'],
+    [34 * T, 'the fourth halving'],
+  ];
+  for (const aux of [false, true]) {
+    const kind = aux ? 'merge mined' : 'mined alone';
+    for (const [gap, name] of borders) {
+      const top = guardTop(params, s.ref.headers());
+      for (const off of [-1, 0, 1]) {
+        const ts = top + gap + off;
+        const want = need(ts);
+        // The difficulty of the other side of the border.
+        const other = off < 0 ? need(top + gap) : need(top + gap - 1);
+        const label = `${kind}, stamped ${off < 0 ? 'one second before' : off > 0 ? 'one second after' : 'at'} ${name}`;
+        if (other === want) throw new Error(`${label}: both sides give ${want}`);
+        strict(s, `${label}, with the difficulty of the other side`, 'bad-difficulty', at(ts, other, aux));
+        accept(s, `${label}, with its own difficulty ${want}`, at(ts, want, aux));
+        s.undo();
+      }
+    }
+    {
+      const ts = guardTop(params, s.ref.headers()) + 2 ** 31;
+      if (need(ts) !== params.minDifficulty) throw new Error('a silence of 2^31 s must give the minimum');
+      strict(s, `${kind}, 2^31 s of silence, the minimum plus one`, 'bad-difficulty', at(ts, params.minDifficulty + 1n, aux));
+      accept(s, `${kind}, 2^31 s of silence, the minimum`, at(ts, params.minDifficulty, aux));
+      s.undo();
+    }
+  }
+  // A cut block that stays, and the blocks after it: the next block is judged from its stamp.
+  {
+    const ts = guardTop(params, s.ref.headers()) + 30 * T;
+    accept(s, 'a cut block that stays', at(ts, need(ts), true));
+    for (let i = 0; i < 5; i++) s.commit(s.draft(), { dt: T, aux: i % 2 === 0 ? true : undefined });
+  }
+  // The top is the highest stamp in the window, not the parent's.
+  {
+    const parent = s.ref.headers().at(-1)!;
+    s.commit(s.draft(), { timestamp: parent.timestamp + params.futureTimeLimit, aux: true });
+    const high = s.ref.headers().at(-1)!.timestamp;
+    s.commit(s.draft(), { timestamp: high - 1 });
+    const top = guardTop(params, s.ref.headers());
+    if (top !== high) throw new Error('the top must be the higher stamp');
+    // One second before the border of the top, and already past the border of the parent's stamp.
+    const ts = top + 16 * T - 1;
+    strict(s, 'one second before the border of the top, the cut difficulty', 'bad-difficulty', at(ts, need(ts + 1), false));
+    accept(s, 'one second before the border of the top, the uncut difficulty', at(ts, need(ts), false));
+  }
+  s.commit(s.draft(), { dt: T, aux: true });
+  s.status();
+  return s;
+}
+
+// Scrypt: blocks of both kinds on a testnet copy, a weak parent, a weak block mined alone, a
+// powHash field that is not the block's, and one guard border.
+export function chainAuxScrypt(): Stream {
+  const S = 4;
+  const params = variant(getParams('testnet'), { magic: 'LMEOW-CHECK-AUX-SCRYPT', genesisDifficulty: 16n, minDifficulty: 1n, auxSwitchHeight: S });
+  const T = params.targetBlockTime;
+  const s = new Stream(params, 'aux_scrypt');
+  s.init();
+  const key = testKey('aux-scrypt-user');
+  for (let i = 0; i < 24; i++) {
+    const d = s.draft();
+    if (i % 5 === 0) s.release(d, key.address, 1000n + BigInt(i));
+    if (i % 5 === 3) s.pay(d, key, s.rng.bytes(32), 100n, 10n, utf8(`a${i}`));
+    const merged = s.ref.height + 1 >= S && i % 2 === 1;
+    s.commit(d, { dt: T + s.rng.int(30) - 15, aux: merged ? auxShape(s.rng) : undefined });
+    if (i === 10) {
+      const b = s.block([], { dt: T, aux: true });
+      const a = s.submit(b, { powHash: new Uint8Array(32).fill(0xff) });
+      s.notes.push(`${a.status === STATUS.OK ? 'ok  ' : 'MISS'} merge mined block with 32 bytes 0xff as powHash: wanted OK`);
+      if (a.status !== STATUS.OK) throw new Error('the powHash field must be ignored');
+    }
+    if (i === 14) strict(s, 'scrypt, a parent header that misses the target', 'bad-pow', s.block([], { dt: T, aux: { weak: true } }));
+    if (i === 16) {
+      const b = s.block([], { dt: T, grind: false });
+      let blk: Block | null = null;
+      for (let n = 0n; !blk; n++) {
+        const h = { ...b.header, nonce: n };
+        if (!powMeetsTarget(powHashOfWorkHeader(params, workHeader(h)), h.difficulty)) blk = { header: h, txs: [] };
+      }
+      strict(s, 'scrypt, mined alone, work that misses the target', 'bad-pow', blk);
+    }
+  }
+  {
+    const top = guardTop(params, s.ref.headers());
+    const ts = top + 16 * T;
+    const need = (t: number) => requiredDifficulty(params, s.ref.headers(), s.ref.height + 1, t);
+    strict(s, 'scrypt, at the first halving with the uncut difficulty', 'bad-difficulty', s.block([], { timestamp: ts, aux: true, pre: (h) => ({ ...h, difficulty: need(ts - 1) }) }));
+    accept(s, 'scrypt, at the first halving with the cut difficulty', s.block([], { timestamp: ts, aux: true, pre: (h) => ({ ...h, difficulty: need(ts) }) }));
+  }
+  s.commit(s.draft());
+  s.status();
+  return s;
+}
+
+// HELLO and the INIT of protocol 2, each malformed once, then the good INIT.
+export function chainAuxBadInit(): Stream {
+  const params = auxNet(3);
+  const s = new Stream(params, 'aux_bad_init');
+  const good = encodeInit(params);
+  // The two protocol 2 fields: u64 auxSwitchHeight, u32 auxChainId.
+  const tail = good.length - 12;
+  const changed = (f: (v: DataView) => void): Uint8Array => {
+    const b = good.slice();
+    f(new DataView(b.buffer, b.byteOffset, b.byteLength));
+    return b;
+  };
+  const want = (label: string, a: Answer, status: number) => {
+    s.notes.push(`${a.status === status ? 'ok  ' : 'MISS'} ${label}: wanted status ${status}, got ${a.status}`);
+    if (a.status !== status) throw new Error(`${label}: status ${a.status}`);
+  };
+  want('HELLO with a payload', s.send(KIND.HELLO, new Uint8Array(1)), STATUS.BAD);
+  want('STATUS before INIT', s.send(KIND.STATUS), STATUS.BAD);
+  want('PREPARE before INIT', s.send(KIND.PREPARE, s.rng.bytes(300)), STATUS.BAD);
+  want('HELLO before INIT', s.send(KIND.HELLO), STATUS.OK);
+  want('switch height 0', s.send(KIND.INIT, changed((v) => v.setBigUint64(tail, 0n, true))), STATUS.BAD);
+  want('switch height 2^53', s.send(KIND.INIT, changed((v) => v.setBigUint64(tail, 2n ** 53n, true))), STATUS.BAD);
+  want('switch height 2^64 - 1', s.send(KIND.INIT, changed((v) => v.setBigUint64(tail, 2n ** 64n - 1n, true))), STATUS.BAD);
+  for (const id of [0, 78, 98, 77 + 65536]) want(`chain id ${id}`, s.send(KIND.INIT, changed((v) => v.setUint32(tail + 8, id, true))), STATUS.BAD);
+  want('INIT one byte short', s.send(KIND.INIT, good.slice(0, good.length - 1)), STATUS.BAD);
+  want('INIT without the chain id', s.send(KIND.INIT, good.slice(0, good.length - 4)), STATUS.BAD);
+  {
+    const c = new Uint8Array(good.length + 1);
+    c.set(good);
+    want('INIT one byte too long', s.send(KIND.INIT, c), STATUS.BAD);
+  }
+  want('HELLO again before INIT', s.send(KIND.HELLO), STATUS.OK);
+  want('the good INIT', s.send(KIND.INIT, good), STATUS.OK);
+  want('HELLO after INIT', s.send(KIND.HELLO), STATUS.BAD);
+  want('a second INIT', s.send(KIND.INIT, good), STATUS.BAD);
+  s.status();
+  s.commit(s.draft());
+  s.commit(s.draft());
+  s.commit(s.draft(), { aux: true });
+  s.status();
+  return s;
+}
+
+export const AUX_CHAINS: Record<string, () => Stream> = {
+  aux_switch: chainAuxSwitch,
+  aux_refused: chainAuxRefused,
+  aux_guard: chainAuxGuard,
+  aux_scrypt: chainAuxScrypt,
+  aux_bad_init: chainAuxBadInit,
+};
+
 const UNREACHABLE: Record<string, string> = {
   'memo-too-long': 'maxMemoBytes is fixed at 80, the same limit the parser applies, so a longer memo is always bad-encoding first',
   'bad-tx-field': 'given only by serializeTx on a malformed in memory object; parseBlock never builds one',
@@ -1131,6 +1605,9 @@ async function main(): Promise<void> {
   const pq = args.indexOf('--pairs');
   const pairs = pq >= 0;
   if (pairs) args.splice(pq, 1);
+  const ax = args.indexOf('--aux');
+  const aux = ax >= 0;
+  if (aux) args.splice(ax, 1);
   const fz = args.indexOf('--fuzz');
   if (fz >= 0) {
     // Random chains: --fuzz <seed> <count>. The generator lives in fuzz.ts.
@@ -1139,7 +1616,7 @@ async function main(): Promise<void> {
     if (!seed || !Number.isSafeInteger(count) || count < 1) throw new Error('--fuzz takes a seed and a count');
     args.splice(fz, 3);
     const { fuzzRun } = await import('./fuzz.ts');
-    const { findings } = fuzzRun(args[0], seed, count, sigsMode, console.log, pairs);
+    const { findings } = fuzzRun(args[0], seed, count, sigsMode, console.log, pairs, aux);
     console.log(`fuzz done, findings: ${findings.length}`);
     return;
   }
@@ -1149,7 +1626,8 @@ async function main(): Promise<void> {
     process.exit(2);
   }
   // The sigs chain lies in its answer bytes, so it exists only for a mode that recomputes them.
-  const all: Record<string, () => Stream> = sigsMode === 'none' ? CHAINS : { ...CHAINS, ...SIG_CHAINS };
+  // --aux: the protocol 2 chains only. Without it the chains of launch day, unchanged.
+  const all: Record<string, () => Stream> = aux ? AUX_CHAINS : sigsMode === 'none' ? CHAINS : { ...CHAINS, ...SIG_CHAINS };
   for (const name of names.length ? names : Object.keys(all)) {
     const make = all[name];
     if (!make) throw new Error(`unknown chain ${name}`);

@@ -5,30 +5,53 @@ import {
   ConsensusError,
   blockId,
   equal,
-  fromHex,
   parseBlock,
   parseCert,
   parseCheckpoint,
   parseTx,
-  powHash,
-  powMeetsTarget,
   serializeBlock,
   serializeCert,
   serializeCheckpoint,
   serializeTx,
-  toHex,
+  sha3,
   txId,
+  txSender,
+  workOk,
 } from '../core/index.ts';
-import type { Block, BlockHeader, Checkpoint, CheckpointKeyCert } from '../core/index.ts';
+import type { Block, BlockHeader, Checkpoint, CheckpointKeyCert, Tx } from '../core/index.ts';
 import type { AcceptResult, ForkSlot, NetControl, NodeChain, PeerInfo } from './api.ts';
+import { StoreDamage, headerFloorCheck } from './chain.ts';
+import { MEMPOOL_MAX_RELEASES, MEMPOOL_MAX_TXS } from './mempool.ts';
+
+// Hex in one piece. The core version joins a text from its digits, and the engine keeps every
+// part of such a text for as long as the text lives, so a set of ids cost many times its length.
+function toHex(b: Uint8Array): string {
+  return Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString('hex');
+}
+
+// The same answers and the same refusals as fromHex in src/core/bytes.ts, in less time.
+export function fromHex(hex: string): Uint8Array {
+  if (typeof hex !== 'string' || hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) {
+    throw new ConsensusError('bad-hex', 'expected an even number of hex digits');
+  }
+  return new Uint8Array(Buffer.from(hex, 'hex'));
+}
+
+// The key Peer.known holds for a checkpoint or a certificate: a digest of its bytes, so what a
+// peer sends is not kept whole (PP11).
+function knownKey(prefix: string, hex: string): string {
+  return prefix + toHex(sha3(fromHex(hex)));
+}
 
 const PROTOCOL_VERSION = 1;
 const SYNC_BATCH = 50;
 
 // One line holds one JSON message. The largest honest message is a single block:
 // 172 header bytes and a body of up to 4,000,000 bytes including its count, so
-// 8,000,344 hex characters plus the JSON around it. 10 MiB leaves room for that
-// and for a `blocks` reply, which the sender trims to fit under this cap.
+// 8,000,344 hex characters plus the JSON around it. A merge mined block also
+// carries a 4 byte proof length and a proof of at most 22,100 bytes: 172 + 4 +
+// 22,100 + 4,000,000 bytes is 8,044,552 hex characters. 10 MiB leaves room for
+// that and for a `blocks` reply, which the sender trims to fit under this cap.
 export const MAX_LINE_CHARS = 10 * 1024 * 1024;
 const BLOCKS_REPLY_BUDGET = MAX_LINE_CHARS - 64 * 1024;
 
@@ -43,13 +66,188 @@ const HELLO_TIMEOUT_MS = 10_000;
 const KEEP_SLOTS = 4;
 // The line before hello is the hello itself, about 250 characters.
 const MAX_HELLO_CHARS = 64 * 1024;
-// A peer whose unsent bytes pass this is let go. The largest honest backlog is
-// two getblocks answers of up to 10 MiB each plus one relayed block of up to
-// 8 MB: about 28 MB. A peer that asks and never reads would grow it without end.
-const MAX_SEND_BACKLOG = 48 * 1024 * 1024;
+// A peer whose unsent bytes pass this is let go. The node answers nothing more
+// a peer asks while more than SEND_LOW_MARK of its bytes wait (round 7, H7), so
+// what waits is at most the low mark, one answer of up to 10 MiB and the small
+// lines every peer is sent (inv, checkpoint, cert): about 12 MiB.
+const MAX_SEND_BACKLOG = 24 * 1024 * 1024;
+// While more than this waits unsent for a peer, or while one blocks answer to
+// it has not drained, the node answers nothing more that peer asks (see
+// ASK_QUEUE). A blocks answer of today's chain is far smaller. A full one is
+// larger, so it waits alone.
+const SEND_LOW_MARK = 1024 * 1024;
+// Unsent bytes of all peers together. Past it the peer with the most is let go.
+// 36 inbound peers can hold at most 36 times 11 MiB under the low mark, about
+// 400 MiB, only when every answer is a full 10 MiB one. 256 MiB of strings
+// stays inside the heap of a node on a server with 2 GB of memory.
+const MAX_SEND_TOTAL = 256 * 1024 * 1024;
+// Text a held peer may leave waiting to be read: one line of the size cap and
+// one more chunk. The socket is paused while the peer is held, so an honest
+// peer never passes this.
+const MAX_INPUT_WAIT = MAX_LINE_CHARS + 1024 * 1024;
+// Each peer pays for the work its lines cost the node: one token a line, one
+// for each id it names in an inv or getdata, one for each block read for its
+// getblocks. Tokens come back at READ_RATE a second up to READ_BURST. A peer
+// with none left is held as above until it has one again. An honest node
+// syncing at 1,000 blocks a second is never held. 36 peers at this rate cost the
+// node what 36 honest peers syncing from it at once cost.
+const READ_RATE = 1_000;
+// Round 8 (f): one full waiting list (MEMPOOL_MAX_TXS, 5,000 transfers) relayed
+// by one launch day peer costs 5,000 inv lines of one id (1 for the line, 1 for
+// the id, 1 for the end of the list) and 5,000 tx lines (1 each): 20,000. A
+// block inv (3) and the block line (1) come on top. The burst holds all of it
+// and 476 more, so an honest full list never runs a reader dry.
+const READ_BURST = 20_480;
+// Round 8 (d): a line that announces or carries a block is read while the
+// peer's tokens are above minus this, so it never waits for the refill. The
+// refill is the same, so over time the peer pays for these lines too.
+const BLOCK_RESERVE = 64;
+// Round 8c (ruling on H7 and H10): block id steps (a lookup for an inv, a read
+// from disk for a getdata) also draw on a second bucket per peer, of
+// BLOCK_ID_BURST refilled at READ_RATE. So the one time burst of block work stays
+// at its round 7 size while transfers keep READ_BURST. A block line we are handed
+// never draws on it. An honest peer sends 1 block id per inv (launch day) and
+// at most 16 per getdata, far under it.
+const BLOCK_ID_BURST = 2_000;
+// Round 8 (a, b, c): transactions are announced per peer from a queue, not
+// written at once. Lists of at most TX_INV_IDS ids leave it every TX_INV_MS,
+// and only while the peer has less than TX_LOW_MARK bytes unsent. A tx answer
+// is written only under the same mark, so a block line written now waits
+// behind at most TX_LOW_MARK bytes and one transaction.
+// The reader pays 1 + 16 + 1 = 18 tokens for one full list and 1 a tx line for
+// the 16 it then asks for: 34 tokens each 64 ms, 531 a second, 53% of
+// READ_RATE. A full waiting list of 5,000 transfers and 1,000 reserve releases takes
+// 6,000 / 16 x 64 ms = 24 s. Its reader pays 12,750 of the READ_BURST of 20,480.
+const TX_INV_IDS = 16;
+const TX_INV_MS = 64;
+const TX_LOW_MARK = 64 * 1024;
+// Ids waiting to be announced to one peer, and ids one peer offered that wait
+// to be asked for: at most the waiting list, the oldest dropped. Relay of a
+// transaction to one peer is best effort: the peer hears of it from another
+// peer or in a block. This is the one place where dropping is right.
+const TX_QUEUE_IDS = MEMPOOL_MAX_TXS + MEMPOOL_MAX_RELEASES;
+// Round 8 (g): transfers asked of one peer and not yet received. 1 MiB of
+// transfers of the mean size the waiting list allows (MEMPOOL_MAX_BYTES /
+// MEMPOOL_MAX_TXS = 5,355 bytes, 10,710 hex characters and a 32 character
+// frame) is 97, fewer than 128, so the window is 97.
+const TX_WINDOW = Math.min(128, Math.floor((1024 * 1024) / (2 * 5_355 + 32)));
+// Transaction getdata lists of one peer that wait for an answer. A full queue
+// drops the newest list: the asker is not held for it.
+const TX_ASK_QUEUE = 64;
+// Round 8c (P18). An honest node of either version sends a tx line only as the
+// answer to a getdata. A peer owes a transfer while an ask of this node to it
+// is not answered. A tx line from a peer that owes none is dropped unread, and
+// more than UNASKED_TX_LIMIT of those in UNASKED_TX_MS is a fault. A transfer
+// whose id was not asked of the peer is a fault.
+// Build round 6 (PP3): an ask that timed out keeps its place in the window
+// until its answer comes, until the peer answers a later ask (answers come in
+// the order of the asks in both versions), or for TX_LATE_MS. So asks do not
+// grow faster than answers, and an open ask is not forgotten. At most
+// TX_LATE_IDS asks of one peer are remembered.
+const TX_LATE_MS = 5 * 60_000;
+const TX_LATE_IDS = 1_024;
+const UNASKED_TX_LIMIT = 4;
+const UNASKED_TX_MS = 60_000;
+// An ask for a transfer that is not answered in this time frees its place, and
+// the id is asked of another peer that offered it. Never more than the sync
+// timeout. Each peer keeps its own offers (at most TX_QUEUE_IDS), so no peer
+// can push out what another one offered (PP12, PP17).
+const TX_ASK_MS = 5_000;
+// Ids the waiting list refused, node wide, cleared when a block comes. An id
+// here is not asked for again from anyone.
+const REJECTED_IDS = 20_000;
+// After TX_REJECT_LIMIT refused transfers from one peer in TX_REJECT_MS, it is
+// asked for at most TX_SLOW_RATE transfers a second for TX_PAUSE_MS. This is no
+// fault: a launch day peer at a full waiting list relays transfers the new
+// eviction step refuses, and an outsider can hand an honest peer transfers that
+// conflict with ours (PP13). So what it offers meanwhile is kept and asked for,
+// and a transfer that is taken gives its place back at once. A refused transfer
+// costs no signature check: the signature is checked last.
+const TX_REJECT_LIMIT = 32;
+const TX_REJECT_MS = 60_000;
+const TX_PAUSE_MS = 60_000;
+const TX_SLOW_RATE = 4;
+const TX_SLOW_BURST = 8;
+// PP1. A transfer whose nonce is ahead of what this node knows of its sender
+// came too early. Its id waits until the nonces before it are here, then at
+// most TX_GAP_RUN of the sender's waiting ids are asked for again in order.
+// After a block TX_GAP_STEP waiting ids are looked at per turn of the event loop.
+const TX_GAP_RUN = 16;
+const TX_GAP_STEP = 200;
+// While a sync stores new blocks, transfers are not asked for: a node behind
+// would refuse transfers that are good at the peer's tip. The hold lasts only
+// while blocks really arrive: SYNC_TX_QUIET_MS after the last block a sync
+// stored, transfers are asked again whatever any peer claims. Ids offered
+// meanwhile wait in the want queues.
+const SYNC_TX_QUIET_MS = 5_000;
+const SYNC_TX_START_MS = 60_000;
+// Round 8c (P19). A line longer than this is read only as the answer to an
+// open ask of this node (blocks, a block, a transfer, peers). The largest honest line
+// that is not such an answer is a cert, 5,273 bytes or 10,546 hex characters
+// with its frame. An inv or getdata holds at most MAX_LIST_IDS ids.
+const SMALL_LINE_CHARS = 16 * 1024;
+// Build round 6. The largest type, a type 3 of 16,366 bytes, is 32,732 hex characters.
+const MAX_TX_CHARS = 64 * 1024;
+// The answer to the one getpeers of a connection (PP18). An honest one names at most the
+// peers of a node, 36 inbound ones and those it dialed, each up to 283 characters.
+const MAX_PEERS_CHARS = 128 * 1024;
+// Input of all peers together that waits, unfinished lines included (PP10), in characters. A
+// character takes one or two bytes, so this is at most 256 MiB of memory. Past it one of
+// the peers that hold more than INPUT_LARGE is let go without a ban.
+const MAX_INPUT_TOTAL = 128 * 1024 * 1024;
+const INPUT_LARGE = 1024 * 1024;
+const INPUT_STEP = 64 * 1024;
+// Bytes of answers one address may take (PP16), as buckets that start full. An answer that
+// finds its bucket empty waits, it is never refused. The transfers of one full waiting list
+// are 54 MB of hex and its reserve releases 33 MB. The chain takes at most one block of 4 MB in 75 s, 107 KB of hex a second.
+// A transfer served more than SERVE_REPEATS times on one connection costs SERVE_REPEAT_COST
+// times its size: an honest node asks again only for one that came before its turn.
+const SERVE_TX_BURST = 96 * 1024 * 1024;
+const SERVE_TX_RATE = 1024 * 1024;
+const SERVE_BLOCK_BURST = 256 * 1024 * 1024;
+const SERVE_BLOCK_RATE = 8 * 1024 * 1024;
+const SERVE_REPEATS = 2;
+const SERVE_REPEAT_COST = 16;
+// A line longer than this is checked for its bracket depth before the parse.
+// An honest line goes 3 deep (a peers answer). Past MAX_DEPTH it is a fault.
+const DEPTH_CHECK_CHARS = 4 * 1024;
+const MAX_DEPTH = 8;
+// Lines and ids handled for one peer before the event loop gets a turn.
+const PUMP_STEPS = 64;
+// What a peer asks of the node (getblocks, getdata, getpeers) waits in a queue
+// of at most ASK_QUEUE while the peer is held, and its inv lists in one of
+// LOOK_QUEUE while it has no read token. The node goes on reading the peer's
+// other lines, its answers to our own requests among them, so two nodes that
+// are held by each other still read each other and drain. Only a full queue
+// stops the reading. An honest node has one getblocks open and a getdata for
+// each item it was offered and lacks.
+const ASK_QUEUE = 64;
+const LOOK_QUEUE = 64;
+// A peer whose ask queue stays full while it is held for one sync timeout is
+// let go without a ban: it asks and does not read. An honest node reads what
+// it asked for, so its answer drains long before that.
+const ASK_STUCK = 1;
+// PP2: a peer that took at least this much from the node in that time does read, only slowly.
+const ASK_STUCK_BYTES = 64 * 1024;
+// Inbound connections from one address key (hostKey), keep list addresses
+// aside (round 7, H4).
+// An IPv6 address counts here by its /32 (see slotKey), because a /48 with
+// 65,536 keys of hostKey costs nothing at a tunnel broker.
+const PER_ADDRESS = 4;
+// The inbound peers connected longest that were useful (see P2P.useful)
+// never give their slot up to a newcomer.
+const PROTECTED_SLOTS = 8;
+// Round 8 (h): the inbound peers connected longest that sent a valid line after
+// their hello also keep their slot. With PROTECTED_SLOTS at most 16 of the 32
+// inbound slots are protected, and at least 16 turn over.
+const AGED_SLOTS = 8;
 // Ids in one inv or getdata list. An honest node names one id per inv and asks
-// only for ids it was offered, so its lists hold one id.
-const MAX_LIST_IDS = 1_000;
+// only for ids it was offered, so its lists hold one id. This is true of the
+// launch day code too (announce and onInv there).
+const MAX_LIST_IDS = 16;
+// The largest block in hex, as in MAX_LINE_CHARS. A blocks answer whose text
+// plus this still fits under BLOCKS_REPLY_BUDGET was not cut for its size.
+const MAX_BLOCK_CHARS = 8_044_552;
 // Blocks in one blocks answer. An honest answer holds at most SYNC_BATCH.
 const MAX_BLOCKS_LIST = 1_000;
 // A host from a peers message: a host name or an IP address.
@@ -237,6 +435,16 @@ export function hostKey(host: string): string {
   return g.slice(0, 4).map((x) => x.toString(16)).join(':') + '::/64';
 }
 
+// The key inbound slots are counted under (round 7, H4): hostKey, except that
+// a global IPv6 address stands for its whole /32. A link local address and ::1
+// keep their hostKey.
+export function slotKey(host: string): string {
+  const key = hostKey(host);
+  if (!key.endsWith('::/64')) return key;
+  const g = key.slice(0, -5).split(':');
+  return `${g[0]}:${g[1]}::/32`;
+}
+
 // The eight 16 bit groups of an IPv6 address, or null when it is not one.
 function ipv6Groups(h: string): number[] | null {
   const halves = h.split('::');
@@ -310,6 +518,15 @@ export interface P2POptions {
   // Unsent bytes a peer may leave waiting, in bytes. Default MAX_SEND_BACKLOG.
   // Tests make it small.
   sendBacklog?: number;
+  // Unsent bytes of all peers together, in bytes. Default MAX_SEND_TOTAL.
+  sendTotal?: number;
+  // Input of all peers together that waits, in characters. Default MAX_INPUT_TOTAL.
+  inputTotal?: number;
+  // The byte buckets for answers. Defaults SERVE_TX_BURST and its neighbours.
+  serve?: { txBurst?: number; txRate?: number; blockBurst?: number; blockRate?: number };
+  // Inbound connections from one address key (slotKey). Default PER_ADDRESS.
+  // Tests of other rules that open many loopback peers set it high.
+  inboundPerAddress?: number;
 }
 
 // A peer whose far fork work was put off because the node-wide budget had no
@@ -334,6 +551,11 @@ interface SyncState {
   movedAt: number;
   // True when this sync was paid from the far budget since it last moved.
   paid: boolean;
+  // The pace check (see outpaced): when its window began and how many blocks
+  // this sync stored in it.
+  // A sync that a turn started has none until its first check.
+  windowAt?: number;
+  windowStored?: number;
 }
 
 class Peer {
@@ -352,7 +574,18 @@ class Peer {
   refused = false;
   // Lowest height the peer still has full blocks for (from its hello). 0 for an archive node.
   lowest = 0;
-  buffer = '';
+  // Round 8 (P17). Input is kept so that no character is copied or searched
+  // twice: whole lines wait in lines (from lineAt on, linesChars characters
+  // together), and the start of a line with no end yet waits in parts, chunk
+  // by chunk, partChars characters together. Only a new chunk is searched for
+  // a line end, and the parts are joined once, when the end comes.
+  lines: string[] = [];
+  lineAt = 0;
+  linesChars = 0;
+  parts: string[] = [];
+  partChars = 0;
+  // The most characters the unfinished line may have, from its first ones. null: not looked at yet.
+  partCap: number | null = null;
   // Where a far fork this peer shows is weighed (chain.ts, ForkSlot).
   slot: ForkSlot = { probe: null };
   // The far fork bill of a peer whose address is never banned (see P2P.farBill).
@@ -389,6 +622,90 @@ class Peer {
   wants: { from?: number } | null = null;
   // When the last getblocks went out.
   askedAt = 0;
+  // The height this peer claims for the choice of the sync place and for short
+  // answers: from its hello, raised only by a block from it that this node
+  // stored. height above may also be raised by blocks that were only checked.
+  claimed = 0;
+  // A write to this peer was refused by the socket and its 'drain' has not come yet.
+  drainWait = false;
+  // A blocks answer to this peer is still waiting for that drain.
+  answerOpen = false;
+  // What this peer asked of the node and is not answered yet (getblocks,
+  // getdata, getpeers), and the inv lists it sent that are not looked up yet.
+  asks: Msg[] = [];
+  looks: Msg[] = [];
+  // The getdata and the inv whose ids are being handled, one id at a time.
+  askWork: IdWork | null = null;
+  lookWork: IdWork | null = null;
+  // Runs while the ask queue is full and the peer is held (see ASK_STUCK).
+  stuckTimer: NodeJS.Timeout | null = null;
+  // Its read tokens (see READ_RATE) and when they were last refilled.
+  tokens = READ_BURST;
+  tokensAt = performance.now();
+  // Its block id tokens (see BLOCK_ID_BURST), when they were last refilled, and the
+  // timer that hands its block id work on once they are back.
+  blockIdTokens = BLOCK_ID_BURST;
+  blockIdAt = performance.now();
+  blockDryTimer: NodeJS.Timeout | null = null;
+  // A timer that hands this peer's input on once it has tokens again, and
+  // whether a turn of the event loop for it is already asked for.
+  dryTimer: NodeJS.Timeout | null = null;
+  pumpQueued = false;
+  // When the connection was made, and when the peer was last useful (see
+  // useful): the order inbound peers give their slots up in.
+  connectedAt = 0;
+  usefulAt = 0;
+  // Round 7 (H6c): set once this peer has held the sync place, and the time its
+  // last batch that stored blocks took per stored block, from the getblocks to
+  // the last block stored. null: no such batch yet.
+  tried = false;
+  pace: number | null = null;
+  // Round 8 (h): set by the first valid line after hello.
+  spoke = false;
+  // Round 8. Ids to announce to this peer and the timer that sends them.
+  txOut = new Set<string>();
+  // Input held when the sum over all peers was last taken.
+  inputSeen = 0;
+  txTimer: NodeJS.Timeout | null = null;
+  // Inv lists that carry block ids, looked up before any other (see BLOCK_RESERVE).
+  blockLooks: Msg[] = [];
+  blockWork: IdWork | null = null;
+  // Its getdata lists for transactions, answered only under TX_LOW_MARK.
+  txAsks: Msg[] = [];
+  txAskWork: IdWork | null = null;
+  // Ids it offered that we lack (txOffers). Those of them that are to be asked of it now
+  // (txWant), and those asked of it, with the time and the number of the ask.
+  txOffers = new Set<string>();
+  txWant = new Set<string>();
+  txAsked = new Map<string, TxAsk>();
+  txAskSeq = 0;
+  txAskTimer: NodeJS.Timeout | null = null;
+  txAskDue = 0;
+  // Asks that timed out or were met by another peer, so a late answer is no fault. txLateOpen
+  // counts those whose answer may still come: they keep their place in the window (PP3).
+  txLate = new Map<string, TxAsk>();
+  txLateOpen = 0;
+  // When its last tx line came, and how many asks timed out since a transfer of it was taken.
+  txLineAt = 0;
+  txMisses = 0;
+  // Times of tx lines it sent unasked, and of transfers of it the waiting list refused. Until
+  // txPauseUntil it is asked for few (TX_SLOW_RATE), paid from txSlowTokens.
+  unaskedAt: number[] = [];
+  rejectsAt: number[] = [];
+  txPauseUntil = 0;
+  txSlowTokens = 0;
+  txSlowAt = 0;
+  // Answers this node still waits for: block lines, and the one peers line.
+  blocksDue = 0;
+  peersDue = 0;
+  // How often each transfer was served on this connection, and its byte buckets when its
+  // address has none (see serveOf).
+  txServed = new Map<string, number>();
+  serve: ServeBudget | null = null;
+  serveTimer: NodeJS.Timeout | null = null;
+  helloTimer: NodeJS.Timeout | null = null;
+  // Round 8c (iv): the bytes written when its full txAsks queue was last seen, and the timer.
+  txStuckTimer: NodeJS.Timeout | null = null;
 
   constructor(socket: Socket, direction: 'in' | 'out', host: string, port: number) {
     this.socket = socket;
@@ -411,7 +728,49 @@ class Peer {
   }
 }
 
+// One ask for a transfer: when, its number on this connection, and whether its answer may still come.
+interface TxAsk {
+  at: number;
+  seq: number;
+  open: boolean;
+}
+
+// The byte buckets for the answers to one address (PP16).
+interface ServeBudget {
+  tx: number;
+  block: number;
+  at: number;
+}
+
 type Msg = Record<string, unknown> & { type: string };
+type IdWork = { kind: 'inv' | 'getdata'; blocks: string[]; txs: string[]; i: number; wantBlocks: string[]; wantTxs: string[] };
+
+// One pass over the line: the depth of brackets outside strings (round 8c, P19).
+// A string is skipped with indexOf to its closing quote, so the long hex
+// strings of an honest answer cost about what a copy costs.
+export function tooDeep(line: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < line.length; i++) {
+    const c = line.charCodeAt(i);
+    if (c === 34) {
+      let j = i + 1;
+      for (;;) {
+        j = line.indexOf('"', j);
+        // An open string: the parse refuses the line.
+        if (j === -1) return false;
+        let k = j - 1;
+        while (line.charCodeAt(k) === 92) k--;
+        // An even run of backslashes before the quote: it ends the string.
+        if ((j - 1 - k) % 2 === 0) break;
+        j++;
+      }
+      i = j;
+    } else if (c === 91 || c === 123) {
+      if (++depth > MAX_DEPTH) return true;
+    } else if (c === 93 || c === 125) depth--;
+  }
+  return false;
+}
 
 function hexList(v: unknown): string[] {
   if (!Array.isArray(v)) return [];
@@ -455,8 +814,12 @@ export class P2P implements NetControl {
   private turnDifficulty = 0n;
   // The counter for Peer.helloAt and Peer.syncedAt.
   private serveSeq = 0;
+  // The counter for Peer.connectedAt and Peer.usefulAt.
+  private connSeq = 0;
   // Address key to the slow mark of a peer from there (see SLOW_KEYS).
   private slowKeys = new Map<string, { until: number; resumeFrom: number | null }>();
+  // Address key to the last pace of a peer from there (see movePlace).
+  private paceKeys = new Map<string, number>();
   // Turns alternate: a work turn goes to the waiting peer with the highest
   // rank, an age turn to the one that has waited longest.
   private farKind: 'work' | 'age' = 'work';
@@ -465,9 +828,32 @@ export class P2P implements NetControl {
   private wakeTimer: NodeJS.Timeout | null = null;
   // Address key to the fork slot a peer left behind when it hung up (see PARK_LIMIT).
   private parked = new Map<string, { slot: ForkSlot; at: number }>();
+  // Block id to the time of the last store damage line for it (see served).
+  private damageLogged = new Map<string, number>();
   private parkTimer: NodeJS.Timeout | null = null;
-  private onBlock = (e: { id: Uint8Array }) => this.announce('block', toHex(e.id));
+  private onBlock = (e: { id: Uint8Array }) => {
+    // A new block may make a refused transfer good again (round 8c, P18).
+    this.rejectedTx.clear();
+    this.announce('block', toHex(e.id));
+    this.scanGaps();
+  };
   private onTx = (e: { txid: Uint8Array }) => this.announce('tx', toHex(e.txid));
+  // Round 8 (g): transaction ids asked of some peer and not received yet.
+  private txInFlight = new Map<string, Peer>();
+  // Transaction id to the peers that hold it in their txOffers, no more and no less.
+  private txAnnouncers = new Map<string, Peer[]>();
+  private rejectedTx = new Set<string>();
+  // PP1. Ids that came before their turn, to "sender:nonce", and back. An id is here only
+  // while some peer holds it in its txOffers.
+  private txGaps = new Map<string, string>();
+  private gapKeys = new Map<string, string[]>();
+  private gapScan: Iterator<string> | null = null;
+  // Byte buckets by address key (slotKey), the least recently used first.
+  private serveKeys = new Map<string, ServeBudget>();
+  // When a sync last moved our tip, and the timer that asks again after the hold.
+  private syncStoredAt = 0;
+  private syncStartHoldAt = -Infinity;
+  private txHoldTimer: NodeJS.Timeout | null = null;
 
   constructor(opts: P2POptions) {
     this.opts = opts;
@@ -485,18 +871,79 @@ export class P2P implements NetControl {
   }
 
   // Inbound slots: MAX_INBOUND for anyone, KEEP_SLOTS more for the addresses
-  // this node dials and the keep list. When every slot is taken, the oldest
-  // connection that has not said hello gives its slot up.
+  // this node dials and the keep list. An address key outside that list holds
+  // at most PER_ADDRESS of them. When every slot is taken, the oldest
+  // connection that has not said hello gives its slot up. When none is left
+  // and the newcomer's address holds fewer slots than the address that holds
+  // the most, a peer of that address gives its slot up: the one useful least
+  // recently (see useful), and among peers never useful the oldest.
+  // Round 8 (h): the one to go is the youngest connection of that address that
+  // is not protected. Protected are the PROTECTED_SLOTS longest connected
+  // useful peers and the AGED_SLOTS longest connected peers that sent a valid
+  // line after their hello. When every address holds one slot, it is the
+  // youngest unprotected connection of all. With none, the newcomer is refused.
   private admit(socket: Socket): boolean {
     const host = socket.remoteAddress ?? '?';
     if (this.isBanned(host)) return false;
-    const inbound = [...this.peerSet].filter((p) => p.direction === 'in');
-    const ours = this.keepKeys().has(hostKey(host));
+    const keep = this.keepKeys();
+    const key = hostKey(host);
+    const ours = keep.has(key);
+    const inbound = [...this.peerSet].filter((p) => p.direction === 'in' && !p.socket.destroyed);
+    const count = new Map<string, Peer[]>();
+    for (const p of inbound) {
+      if (keep.has(this.addressKey(p))) continue;
+      const k = slotKey(p.socket.remoteAddress ?? p.host);
+      const list = count.get(k);
+      if (list) list.push(p);
+      else count.set(k, [p]);
+    }
+    const same = count.get(slotKey(host)) ?? [];
+    if (!ours && same.length >= (this.opts.inboundPerAddress ?? PER_ADDRESS)) {
+      const silent = same.find((p) => !p.ready);
+      if (!silent) return false;
+      this.part(silent, 'gave its slot up to a newer connection from its address, it had not said hello');
+      return true;
+    }
     if (inbound.length < MAX_INBOUND || (ours && inbound.length < MAX_INBOUND + KEEP_SLOTS)) return true;
     const silent = inbound.find((p) => !p.ready);
-    if (!silent) return false;
-    this.part(silent, 'gave its slot up, it had not said hello');
+    if (silent) {
+      this.part(silent, 'gave its slot up, it had not said hello');
+      return true;
+    }
+    if (ours) return false;
+    let most = 0;
+    for (const list of count.values()) most = Math.max(most, list.length);
+    if (same.length >= most) return false;
+    const byAge = [...inbound].sort((p, q) => p.connectedAt - q.connectedAt);
+    const kept = new Set([
+      ...byAge.filter((p) => p.usefulAt > 0).slice(0, PROTECTED_SLOTS),
+      ...byAge.filter((p) => p.ready && p.spoke).slice(0, AGED_SLOTS),
+    ]);
+    let out: Peer | null = null;
+    for (const list of count.values()) {
+      if (list.length !== most) continue;
+      for (const p of list) if (!kept.has(p) && (!out || p.connectedAt > out.connectedAt)) out = p;
+    }
+    if (!out) return false;
+    this.part(out, `gave its slot up to a newcomer, its address holds ${most} slots`);
     return true;
+  }
+
+  // A peer was useful when this node took something new from it: a block it
+  // stored or a transaction it took into its waiting list. Being served blocks
+  // counts for nothing, and neither does a hello.
+
+  private useful(peer: Peer): void {
+    peer.usefulAt = ++this.connSeq;
+  }
+
+  private addressKey(peer: Peer): string {
+    return hostKey(peer.socket.remoteAddress ?? peer.host);
+  }
+
+  // A peer this node dialed from its --connect list, or one from an address of the keep list.
+  private isOurs(peer: Peer, keep: Set<string>): boolean {
+    return keep.has(this.addressKey(peer)) || (peer.direction === 'out' && keep.has(hostKey(peer.host)));
   }
 
   private keepKeys(): Set<string> {
@@ -519,6 +966,9 @@ export class P2P implements NetControl {
       server.once('error', reject);
       server.listen(this.opts.port, this.opts.host ?? '127.0.0.1', () => {
         server.off('error', reject);
+        // A failed accept (out of file handles) is an 'error' on the server. With no listener it
+        // would stop the node. It loses one connection, so it is logged and the server goes on.
+        server.on('error', (e: Error) => this.log(`p2p-server-error ${logSafe(e.message)}`));
         this.listenPort = (server.address() as AddressInfo).port;
         for (const c of this.opts.connect ?? []) this.dial(c.host, c.port, true);
         resolve(this.listenPort);
@@ -565,7 +1015,10 @@ export class P2P implements NetControl {
     }
     const socket = tcpConnect({ host, port });
     const peer = this.attach(socket, 'out', host, port);
-    socket.once('connect', () => this.sendHello(peer));
+    socket.once('connect', () => {
+      this.helloLater(peer);
+      this.sendHello(peer);
+    });
     if (persistent) socket.once('close', again);
   }
 
@@ -625,40 +1078,47 @@ export class P2P implements NetControl {
 
   relayCheckpoint(cp: Checkpoint): void {
     const hex = toHex(serializeCheckpoint(cp));
-    this.broadcast({ type: 'checkpoint', hex }, 'cp:' + hex);
+    this.broadcast({ type: 'checkpoint', hex }, knownKey('cp:', hex));
   }
 
   relayCert(cert: CheckpointKeyCert): void {
     const hex = toHex(serializeCert(cert));
-    this.broadcast({ type: 'cert', hex }, 'cert:' + hex);
+    this.broadcast({ type: 'cert', hex }, knownKey('cert:', hex));
   }
 
   private attach(socket: Socket, direction: 'in' | 'out', host: string, port: number): Peer {
     const peer = new Peer(socket, direction, host, port);
+    peer.connectedAt = ++this.connSeq;
     this.peerSet.add(peer);
     socket.setEncoding('utf8');
     socket.setNoDelay(true);
-    // An inbound connection that has not said hello in time is let go without a ban.
-    let helloTimer: NodeJS.Timeout | null = null;
     if (direction === 'in') {
-      const t = setTimeout(() => {
-        this.timers.delete(t);
-        helloTimer = null;
-        if (!peer.ready && !socket.destroyed) this.part(peer, 'no hello in time');
-      }, this.opts.helloTimeoutMs ?? HELLO_TIMEOUT_MS);
-      helloTimer = t;
-      this.timers.add(t);
+      this.helloLater(peer);
+      this.sendHello(peer);
     }
-    if (direction === 'in') this.sendHello(peer);
     socket.on('data', (chunk: string) => this.onData(peer, chunk));
+    socket.on('drain', () => {
+      peer.drainWait = false;
+      peer.answerOpen = false;
+      this.pump(peer);
+      this.flushTx(peer);
+    });
     socket.on('error', () => socket.destroy());
     socket.on('close', () => {
-      if (helloTimer) {
-        clearTimeout(helloTimer);
-        this.timers.delete(helloTimer);
-        helloTimer = null;
+      if (peer.helloTimer) {
+        clearTimeout(peer.helloTimer);
+        this.timers.delete(peer.helloTimer);
+        peer.helloTimer = null;
       }
+      this.clearDry(peer);
+      this.clearStuck(peer);
+      peer.asks = [];
+      peer.looks = [];
+      peer.askWork = null;
+      peer.lookWork = null;
+      this.clearInput(peer);
       this.peerSet.delete(peer);
+      this.closeTx(peer);
       this.park(peer);
       if (peer.ready) this.log(`peer-disconnected ${peer.label()}`);
       if (peer.sync) {
@@ -667,6 +1127,19 @@ export class P2P implements NetControl {
       }
     });
     return peer;
+  }
+
+  // A connection that has not said hello in time is let go without a ban. An inbound one has
+  // this long from the moment it came, one this node dialed from the moment it was made (PP15).
+  // A persistent peer is then dialed again.
+  private helloLater(peer: Peer): void {
+    const t = setTimeout(() => {
+      this.timers.delete(t);
+      peer.helloTimer = null;
+      if (!peer.ready && !peer.socket.destroyed) this.part(peer, 'no hello in time');
+    }, this.opts.helloTimeoutMs ?? HELLO_TIMEOUT_MS);
+    peer.helloTimer = t;
+    this.timers.add(t);
   }
 
   // Drops a peer that broke a rule and keeps its address out for a while.
@@ -690,6 +1163,8 @@ export class P2P implements NetControl {
 
   // A peer that lets its unsent bytes pile up past MAX_SEND_BACKLOG is let go,
   // as if it had hung up: the socket closes and the close handler does the rest.
+  // When the unsent bytes of all peers pass MAX_SEND_TOTAL, the peer with the
+  // most is let go the same way.
   private send(peer: Peer, msg: Msg): void {
     if (peer.socket.destroyed) return;
     const line = JSON.stringify(msg) + '\n';
@@ -698,7 +1173,488 @@ export class P2P implements NetControl {
       peer.socket.destroy();
       return;
     }
-    peer.socket.write(line);
+    if (!peer.socket.write(line)) peer.drainWait = true;
+    if (peer.socket.writableLength === 0) return;
+    const cap = this.opts.sendTotal ?? MAX_SEND_TOTAL;
+    for (let n = 0; n <= this.peerSet.size; n++) {
+      let total = 0;
+      let most: Peer | null = null;
+      for (const p of this.peerSet) {
+        if (p.socket.destroyed) continue;
+        total += p.socket.writableLength;
+        if (!most || p.socket.writableLength > most.socket.writableLength) most = p;
+      }
+      if (!most || total <= cap) return;
+      this.log(`peer-dropped ${most.label()} holds the most unsent bytes, ${most.socket.writableLength} of ${total} for all peers`);
+      most.socket.destroy();
+    }
+  }
+
+  // ---- input: backpressure and read tokens (round 7, H7 and H10) ----
+
+  // The peer is held: the node answers nothing more it asks until the drain.
+  private held(peer: Peer): boolean {
+    return peer.drainWait && (peer.answerOpen || peer.socket.writableLength > SEND_LOW_MARK);
+  }
+
+  // Brings the peer's read tokens up to date and gives back how many it has.
+  private readTokens(peer: Peer): number {
+    const now = performance.now();
+    if (peer.tokens < READ_BURST) peer.tokens = Math.min(READ_BURST, peer.tokens + ((now - peer.tokensAt) * READ_RATE) / 1000);
+    peer.tokensAt = now;
+    return peer.tokens;
+  }
+
+  private blockIdTokensOf(peer: Peer): number {
+    const now = performance.now();
+    if (peer.blockIdTokens < BLOCK_ID_BURST) peer.blockIdTokens = Math.min(BLOCK_ID_BURST, peer.blockIdTokens + ((now - peer.blockIdAt) * READ_RATE) / 1000);
+    peer.blockIdAt = now;
+    return peer.blockIdTokens;
+  }
+
+  // Block id work waits for its tokens: never dropped, never a fault.
+  private blockDry(peer: Peer, need: number): void {
+    if (peer.blockDryTimer !== null || this.stopped) return;
+    const ms = Math.max(1, Math.ceil(((need - peer.blockIdTokens) * 1000) / READ_RATE));
+    const t = setTimeout(() => {
+      this.timers.delete(t);
+      peer.blockDryTimer = null;
+      this.pump(peer);
+    }, ms);
+    peer.blockDryTimer = t;
+    this.timers.add(t);
+  }
+
+  // Whether the next ask is a step over block ids.
+  private askIsBlockIds(peer: Peer): boolean {
+    if (peer.askWork) return peer.askWork.i < peer.askWork.blocks.length;
+    return peer.asks.length > 0 && peer.asks[0].type === 'getdata';
+  }
+
+  private clearDry(peer: Peer): void {
+    if (peer.blockDryTimer !== null) {
+      clearTimeout(peer.blockDryTimer);
+      this.timers.delete(peer.blockDryTimer);
+      peer.blockDryTimer = null;
+    }
+    if (peer.dryTimer === null) return;
+    clearTimeout(peer.dryTimer);
+    this.timers.delete(peer.dryTimer);
+    peer.dryTimer = null;
+  }
+
+  // The peer has no read token left. Its input waits, and a timer hands it on
+  // once a token is back.
+  private dry(peer: Peer): void {
+    if (peer.dryTimer !== null || this.stopped) return;
+    const ms = Math.max(1, Math.ceil(((1 - peer.tokens) * 1000) / READ_RATE));
+    const t = setTimeout(() => {
+      this.timers.delete(t);
+      peer.dryTimer = null;
+      this.pump(peer);
+    }, ms);
+    peer.dryTimer = t;
+    this.timers.add(t);
+  }
+
+  private pumpLater(peer: Peer): void {
+    if (peer.pumpQueued) return;
+    peer.pumpQueued = true;
+    setImmediate(() => {
+      peer.pumpQueued = false;
+      this.pump(peer);
+    });
+  }
+
+  // Input that waits while the peer has no read token or a full queue. The
+  // socket is paused, and a peer that still makes it pass MAX_INPUT_WAIT is let
+  // go without a ban.
+  private hold(peer: Peer): void {
+    peer.socket.pause();
+    const waiting = peer.linesChars + peer.partChars;
+    if (waiting > MAX_INPUT_WAIT) this.part(peer, `sends more than it reads, ${waiting} characters wait`);
+  }
+
+  private clearInput(peer: Peer): void {
+    peer.lines = [];
+    peer.lineAt = 0;
+    peer.linesChars = 0;
+    peer.parts = [];
+    peer.partChars = 0;
+    peer.partCap = null;
+  }
+
+  // The first characters of an unfinished line name its type, as those of a whole one do (see
+  // lineGate). They are looked at once, when the line passes SMALL_LINE_CHARS, so a line that
+  // answers nothing is a fault then and does not wait in memory up to MAX_LINE_CHARS (PP10).
+  // A tx line gets room for the largest transfer: whether it is owed is judged when it ends.
+  private partCapOf(peer: Peer): number {
+    let head = '';
+    for (const p of peer.parts) {
+      head += p.slice(0, 32 - head.length);
+      if (head.length >= 32) break;
+    }
+    if (head.startsWith('{"type":"tx",')) return MAX_TX_CHARS;
+    if (head.startsWith('{"type":"peers",') && peer.peersDue > 0) return MAX_PEERS_CHARS;
+    if (head.startsWith('{"type":"blocks",') && this.owesBlocks(peer)) return MAX_LINE_CHARS;
+    if (head.startsWith('{"type":"block",') && peer.blocksDue > 0) return MAX_LINE_CHARS;
+    return SMALL_LINE_CHARS;
+  }
+
+  // PP10. When the waiting input of all peers passes its bound, one that holds a large part of
+  // it is let go: one that was never useful first, and among those the youngest.
+  private inputTotal(): void {
+    const cap = this.opts.inputTotal ?? MAX_INPUT_TOTAL;
+    const large = Math.min(INPUT_LARGE, cap / 2);
+    let total = 0;
+    const holders: Peer[] = [];
+    for (const p of this.peerSet) {
+      const n = p.linesChars + p.partChars;
+      total += n;
+      if (n > large) holders.push(p);
+    }
+    if (total <= cap || holders.length === 0) return;
+    holders.sort((p, q) => Number(p.usefulAt > 0) - Number(q.usefulAt > 0) || q.connectedAt - p.connectedAt);
+    const out = holders[0];
+    this.part(out, `holds ${out.linesChars + out.partChars} characters of input, ${total} wait for all peers`);
+    this.clearInput(out);
+  }
+
+  // Only the new chunk is searched, each line is cut from it once, and the
+  // parts of a line that came in many chunks are joined once. So the cost is
+  // in proportion to what came in (round 8, P17). The caps are checked against
+  // the running total of the unfinished line, so a long line is dropped as it
+  // passes the cap, not when it ends.
+  private onData(peer: Peer, chunk: string): void {
+    if (peer.socket.destroyed) return;
+    let from = 0;
+    for (;;) {
+      const nl = chunk.indexOf('\n', from);
+      if (nl === -1) break;
+      if (peer.partChars + (nl - from) > MAX_LINE_CHARS) return this.drop(peer, 'line over the size cap');
+      let line = chunk.slice(from, nl);
+      if (peer.parts.length > 0) {
+        peer.parts.push(line);
+        line = peer.parts.join('');
+        peer.parts = [];
+        peer.partChars = 0;
+        peer.partCap = null;
+      }
+      peer.lines.push(line);
+      // The line end counts too, so a run of empty lines is bounded as well.
+      peer.linesChars += line.length + 1;
+      from = nl + 1;
+    }
+    if (from < chunk.length) {
+      const rest = from === 0 ? chunk : chunk.slice(from);
+      peer.parts.push(rest);
+      peer.partChars += rest.length;
+      if (peer.partChars > MAX_LINE_CHARS) return this.drop(peer, 'line over the size cap');
+      if (!peer.ready && peer.lineAt >= peer.lines.length && peer.partChars > MAX_HELLO_CHARS) return this.drop(peer, 'line before hello over the size cap');
+      if (peer.ready && peer.partChars > SMALL_LINE_CHARS) {
+        peer.partCap ??= this.partCapOf(peer);
+        if (peer.partChars > peer.partCap) return this.drop(peer, `line of ${peer.partChars} characters that answers nothing it was asked`);
+      }
+    }
+    // The sum over all peers is taken once for each INPUT_STEP a large input grows, not for every piece.
+    const holds = peer.linesChars + peer.partChars;
+    if (this.opts.inputTotal !== undefined || (holds > INPUT_LARGE && Math.abs(holds - peer.inputSeen) >= INPUT_STEP)) {
+      peer.inputSeen = holds;
+      this.inputTotal();
+    }
+    if (peer.socket.destroyed) return;
+    this.pump(peer);
+  }
+
+  // The next whole line, taken from the queue without a copy. The used front
+  // of the queue is let go once it is half of it, so taking a line costs the
+  // same however many wait.
+  private nextLine(peer: Peer): string | undefined {
+    if (peer.lineAt >= peer.lines.length) return undefined;
+    const line = peer.lines[peer.lineAt++];
+    peer.linesChars -= line.length + 1;
+    if (peer.lineAt >= peer.lines.length) {
+      peer.lines = [];
+      peer.lineAt = 0;
+    } else if (peer.lineAt >= 1024 && peer.lineAt * 2 >= peer.lines.length) {
+      peer.lines = peer.lines.slice(peer.lineAt);
+      peer.lineAt = 0;
+    }
+    return line;
+  }
+
+  // Handles what the peer sent, one line, one ask or one id at a time, and at
+  // most PUMP_STEPS of them before the event loop gets a turn. Lookups for its
+  // inv lists need a read token. Its asks need a token too and wait while it is
+  // held. Its other lines are read while it has a token and neither queue is
+  // full. Lines come whole from onData, which is where the cost of input is
+  // kept in proportion to its length.
+  private pump(peer: Peer): void {
+    for (let steps = 0; ; steps++) {
+      if (peer.socket.destroyed || this.stopped) return;
+      if (steps >= PUMP_STEPS) {
+        peer.socket.pause();
+        return this.pumpLater(peer);
+      }
+      const tokens = this.readTokens(peer);
+      const paid = tokens >= 1;
+      const blockIds = this.blockIdTokensOf(peer);
+      // Block ids first, also on the reserve (round 8, d).
+      const looksWait = peer.blockWork !== null || peer.blockLooks.length > 0;
+      if (tokens > -BLOCK_RESERVE && looksWait && blockIds > -BLOCK_RESERVE) {
+        if (!peer.blockWork) peer.blockWork = this.idWork(peer.blockLooks.shift()!);
+        this.step(peer, peer.blockWork);
+        continue;
+      }
+      if (looksWait && blockIds <= -BLOCK_RESERVE) this.blockDry(peer, 1 - BLOCK_RESERVE);
+      if (paid && (peer.lookWork || peer.looks.length > 0)) {
+        if (!peer.lookWork) peer.lookWork = this.idWork(peer.looks.shift()!);
+        this.step(peer, peer.lookWork);
+        continue;
+      }
+      if (paid && !this.held(peer) && (peer.askWork || peer.asks.length > 0) && this.mayServe(peer, 'block')) {
+        if (blockIds >= 1 || !this.askIsBlockIds(peer)) {
+          if (!this.askStep(peer)) return;
+          continue;
+        }
+        this.blockDry(peer, 1);
+      }
+      // A transaction answer only while little waits unsent (round 8, c).
+      if (paid && !this.held(peer) && peer.socket.writableLength < TX_LOW_MARK && (peer.txAskWork || peer.txAsks.length > 0) && this.mayServe(peer, 'tx')) {
+        if (!peer.txAskWork) peer.txAskWork = this.idWork(peer.txAsks.shift()!);
+        this.step(peer, peer.txAskWork);
+        if (peer.socket.destroyed) return;
+        continue;
+      }
+      if (peer.txAsks.length >= TX_ASK_QUEUE && peer.socket.writableLength >= TX_LOW_MARK) this.txStuckLater(peer);
+      const blockNext = !paid && tokens > -BLOCK_RESERVE && this.blockLineNext(peer);
+      if (!paid && !blockNext) this.dry(peer);
+      if ((!paid && !blockNext) || peer.asks.length >= ASK_QUEUE || peer.looks.length >= LOOK_QUEUE || peer.blockLooks.length >= LOOK_QUEUE) {
+        if (peer.asks.length >= ASK_QUEUE && this.held(peer)) this.stuckLater(peer);
+        // A full queue stops the reading of a block line too, so the refill has to wake the peer (PP5).
+        if (!paid) this.dry(peer);
+        return this.hold(peer);
+      }
+      const line = this.nextLine(peer);
+      if (line === undefined) {
+        if (!peer.ready && peer.partChars > MAX_HELLO_CHARS) return this.drop(peer, 'line before hello over the size cap');
+        peer.socket.resume();
+        return;
+      }
+      peer.tokens -= 1;
+      if (line.length > MAX_LINE_CHARS) return this.drop(peer, 'line over the size cap');
+      if (!peer.ready && line.length > MAX_HELLO_CHARS) return this.drop(peer, 'line before hello over the size cap');
+      if (line.trim() === '') continue;
+      const gate = this.lineGate(peer, line);
+      if (gate === 'skip') continue;
+      if (gate !== null) return this.drop(peer, gate);
+      let msg: unknown;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        return this.drop(peer, 'line is not JSON');
+      }
+      if (msg === null || typeof msg !== 'object' || typeof (msg as Msg).type !== 'string') {
+        return this.drop(peer, 'message has no type');
+      }
+      if (!this.guarded(peer, msg as Msg, () => this.handle(peer, msg as Msg))) return;
+    }
+  }
+
+  // Runs one piece of work for a peer. A broken rule drops it, any other error
+  // parts it. False when the peer is gone.
+  private guarded(peer: Peer, msg: Msg, run: () => void): boolean {
+    try {
+      run();
+    } catch (e) {
+      const reason = `bad ${logSafe(msg.type)} message: ${logSafe((e as Error)?.message)}`;
+      if (e instanceof ConsensusError || e instanceof PeerFault) this.drop(peer, reason);
+      else this.part(peer, reason);
+      return false;
+    }
+    return !peer.socket.destroyed;
+  }
+
+  // One id of a list. The ids were checked when the line was read, so an error here is this
+  // node's own trouble, such as a damaged store: it is logged, the id is left out, and the peer
+  // that named it is not blamed. It never ends the process (PP4).
+  private step(peer: Peer, w: IdWork): void {
+    const id = w.blocks[w.i] ?? w.txs[w.i - w.blocks.length] ?? '';
+    try {
+      this.idStep(peer, w);
+    } catch (e) {
+      this.damage(id, `block or transfer ${id}, named by a peer, is left out`, e);
+    }
+  }
+
+  // The byte buckets of the peer's address, brought up to date (PP16). An address that is never
+  // banned has them on the connection.
+  private serveOf(peer: Peer): ServeBudget {
+    const now = performance.now();
+    const o = this.opts.serve ?? {};
+    const txBurst = o.txBurst ?? SERVE_TX_BURST;
+    const blockBurst = o.blockBurst ?? SERVE_BLOCK_BURST;
+    const key = this.farBillKey(peer) === null ? null : slotKey(peer.socket.remoteAddress ?? peer.host);
+    const b = (key === null ? peer.serve : this.serveKeys.get(key)) ?? { tx: txBurst, block: blockBurst, at: now };
+    if (key === null) peer.serve = b;
+    else {
+      this.serveKeys.delete(key);
+      if (this.serveKeys.size >= SLOW_KEYS) this.serveKeys.delete(this.serveKeys.keys().next().value!);
+      this.serveKeys.set(key, b);
+    }
+    const s = (now - b.at) / 1000;
+    b.tx = Math.min(txBurst, b.tx + s * (o.txRate ?? SERVE_TX_RATE));
+    b.block = Math.min(blockBurst, b.block + s * (o.blockRate ?? SERVE_BLOCK_RATE));
+    b.at = now;
+    return b;
+  }
+
+  // Whether an answer of this kind may go now. One answer may take its bucket below zero. When
+  // it may not, a timer hands the asks on once the bucket is above zero again.
+  private mayServe(peer: Peer, kind: 'tx' | 'block'): boolean {
+    const have = this.serveOf(peer)[kind];
+    if (have > 0) return true;
+    if (peer.serveTimer !== null || this.stopped) return false;
+    const o = this.opts.serve ?? {};
+    const rate = kind === 'tx' ? (o.txRate ?? SERVE_TX_RATE) : (o.blockRate ?? SERVE_BLOCK_RATE);
+    const t = setTimeout(() => {
+      this.timers.delete(t);
+      peer.serveTimer = null;
+      this.pump(peer);
+    }, Math.max(10, Math.min(1000, Math.ceil((-have * 1000) / rate) + 1)));
+    peer.serveTimer = t;
+    this.timers.add(t);
+    return false;
+  }
+
+  // Bytes of this connection the kernel took. A large write counts as it goes out, not only once
+  // it is done.
+  private sentBytes(peer: Peer): number {
+    const s = peer.socket;
+    const h = (s as unknown as { _handle?: { bytesWritten?: number; writeQueueSize?: number } | null })._handle;
+    if (typeof h?.bytesWritten === 'number' && typeof h.writeQueueSize === 'number') return h.bytesWritten - h.writeQueueSize;
+    return s.bytesWritten - s.writableLength;
+  }
+
+  // One ask: a getblocks or a getpeers whole, or one id of a getdata.
+  private askStep(peer: Peer): boolean {
+    if (peer.askWork) {
+      this.step(peer, peer.askWork);
+      return !peer.socket.destroyed;
+    }
+    const msg = peer.asks.shift()!;
+    if (msg.type === 'getdata') {
+      peer.askWork = this.idWork(msg);
+      return true;
+    }
+    return this.guarded(peer, msg, () => (msg.type === 'getblocks' ? this.onGetBlocks(peer, msg) : this.onGetPeers(peer)));
+  }
+
+  // An ask is checked when it is read, so a broken one drops the peer at once,
+  // and it waits in the queue until the peer is not held.
+  private ask(peer: Peer, msg: Msg): void {
+    if (msg.type === 'getblocks') {
+      const from = msg.fromHeight;
+      if (typeof from !== 'number' || !Number.isSafeInteger(from) || from < 0) throw new PeerFault('fromHeight');
+      // Round 8c (P16): only the fields that are used wait in the queue.
+      peer.asks.push({ type: 'getblocks', fromHeight: from, count: typeof msg.count === 'number' ? msg.count : undefined });
+      return;
+    }
+    if (msg.type === 'getpeers') {
+      peer.asks.push({ type: 'getpeers' });
+      return;
+    }
+    if (msg.type === 'getdata') {
+      const blocks = hexList(msg.blockIds);
+      const txs = hexList(msg.txIds);
+      // Round 8 (c): block ids are answered as asks, transaction ids wait for TX_LOW_MARK.
+      if (txs.length > 0 && peer.txAsks.length < TX_ASK_QUEUE) peer.txAsks.push({ type: 'getdata', blockIds: [], txIds: txs });
+      if (blocks.length > 0) peer.asks.push({ type: 'getdata', blockIds: blocks, txIds: [] });
+      return;
+    }
+    peer.asks.push(msg);
+  }
+
+  private idWork(msg: Msg): IdWork {
+    return { kind: msg.type === 'inv' ? 'inv' : 'getdata', blocks: hexList(msg.blockIds), txs: hexList(msg.txIds), i: 0, wantBlocks: [], wantTxs: [] };
+  }
+
+  private clearStuck(peer: Peer): void {
+    if (peer.stuckTimer === null) return;
+    clearTimeout(peer.stuckTimer);
+    this.timers.delete(peer.stuckTimer);
+    peer.stuckTimer = null;
+  }
+
+  private stuckLater(peer: Peer): void {
+    if (peer.stuckTimer !== null || this.stopped) return;
+    const sent = this.sentBytes(peer);
+    const t = setTimeout(() => {
+      this.timers.delete(t);
+      peer.stuckTimer = null;
+      if (peer.socket.destroyed || peer.asks.length < ASK_QUEUE || !this.held(peer)) return;
+      // It reads, only slowly (PP2). The next look comes after the same time.
+      if (this.sentBytes(peer) - sent >= ASK_STUCK_BYTES) return this.stuckLater(peer);
+      this.part(peer, `does not read what it asked for, ${peer.asks.length} asks wait`);
+    }, ASK_STUCK * this.syncTimeout());
+    peer.stuckTimer = t;
+    this.timers.add(t);
+  }
+
+  // One id of an inv or getdata. An inv's ids are looked up, and what the node
+  // lacks is asked for in one getdata once the list is done. A getdata is
+  // answered block by block, each under the same hold.
+  private idStep(peer: Peer, w: IdWork): void {
+    peer.tokens -= 1;
+    const nb = w.blocks.length;
+    if (w.i < nb) peer.blockIdTokens -= 1;
+    if (w.i >= nb + w.txs.length) {
+      if (peer.blockWork === w) peer.blockWork = null;
+      else if (peer.lookWork === w) peer.lookWork = null;
+      else if (peer.txAskWork === w) peer.txAskWork = null;
+      else peer.askWork = null;
+      if (w.kind === 'inv' && w.wantBlocks.length) {
+        peer.blocksDue += w.wantBlocks.length;
+        this.send(peer, { type: 'getdata', blockIds: w.wantBlocks, txIds: [] });
+      }
+      if (w.kind === 'inv' && w.wantTxs.length) this.wantTxs(peer, w.wantTxs);
+      return;
+    }
+    const i = w.i++;
+    if (w.kind === 'inv') {
+      if (i < nb) {
+        const id = w.blocks[i];
+        peer.remember('block:' + id);
+        if (this.chain.hasBlock(fromHex(id))) return;
+        peer.refused = false;
+        w.wantBlocks.push(id);
+      } else {
+        const id = w.txs[i - nb];
+        peer.remember('tx:' + id);
+        if (!this.rejectedTx.has(id) && !this.holdsTx(id)) w.wantTxs.push(id);
+      }
+      return;
+    }
+    if (i < nb) {
+      const id = w.blocks[i];
+      // A block that does not read back from this node's damaged store is left out.
+      const found = this.served(() => this.chain.blockById(fromHex(id)));
+      if (!found) return;
+      peer.remember('block:' + id);
+      const hex = toHex(serializeBlock(found.block));
+      this.serveOf(peer).block -= hex.length;
+      this.send(peer, { type: 'block', hex });
+    } else {
+      const id = w.txs[i - nb];
+      const found = this.txOf(id);
+      if (!found) return;
+      const hex = toHex(serializeTx(found.tx));
+      const times = (peer.txServed.get(id) ?? 0) + 1;
+      if (times === 1 && peer.txServed.size >= TX_QUEUE_IDS) peer.txServed.delete(peer.txServed.keys().next().value!);
+      peer.txServed.set(id, times);
+      this.serveOf(peer).tx -= times > SERVE_REPEATS ? SERVE_REPEAT_COST * hex.length : hex.length;
+      this.send(peer, { type: 'tx', hex });
+    }
   }
 
   private sendHello(peer: Peer): void {
@@ -715,50 +1671,17 @@ export class P2P implements NetControl {
     });
   }
 
-  private onData(peer: Peer, chunk: string): void {
-    // Only the new chunk is searched for a line end, so a long line that comes
-    // in many small chunks costs time in proportion to its length.
-    let nl = chunk.indexOf('\n');
-    let data = peer.buffer + chunk;
-    if (nl !== -1) nl += peer.buffer.length;
-    while (nl !== -1) {
-      const line = data.slice(0, nl);
-      data = data.slice(nl + 1);
-      if (line.length > MAX_LINE_CHARS) return this.drop(peer, 'line over the size cap');
-      if (!peer.ready && line.length > MAX_HELLO_CHARS) return this.drop(peer, 'line before hello over the size cap');
-      if (line.trim() !== '') {
-        let msg: unknown;
-        try {
-          msg = JSON.parse(line);
-        } catch {
-          return this.drop(peer, 'line is not JSON');
-        }
-        if (msg === null || typeof msg !== 'object' || typeof (msg as Msg).type !== 'string') {
-          return this.drop(peer, 'message has no type');
-        }
-        try {
-          this.handle(peer, msg as Msg);
-        } catch (e) {
-          const reason = `bad ${logSafe((msg as Msg).type)} message: ${logSafe((e as Error)?.message)}`;
-          return e instanceof ConsensusError || e instanceof PeerFault ? this.drop(peer, reason) : this.part(peer, reason);
-        }
-        if (peer.socket.destroyed) return;
-      }
-      nl = data.indexOf('\n');
-    }
-    if (data.length > MAX_LINE_CHARS) return this.drop(peer, 'line over the size cap');
-    if (!peer.ready && data.length > MAX_HELLO_CHARS) return this.drop(peer, 'line before hello over the size cap');
-    peer.buffer = data;
-  }
-
   private handle(peer: Peer, msg: Msg): void {
     if (!peer.ready) {
       if (msg.type !== 'hello') return this.drop(peer, `sent ${logSafe(msg.type)} before hello`);
       return this.onHello(peer, msg);
     }
+    peer.spoke = true;
     switch (msg.type) {
       case 'getblocks':
-        return this.onGetBlocks(peer, msg);
+      case 'getdata':
+      case 'getpeers':
+        return this.ask(peer, msg);
       case 'blocks':
         // A guard before the sync code: no honest answer holds more than SYNC_BATCH blocks.
         if (Array.isArray(msg.blocks) && msg.blocks.length > MAX_BLOCKS_LIST) {
@@ -767,8 +1690,6 @@ export class P2P implements NetControl {
         return this.onBlocks(peer, msg);
       case 'inv':
         return this.onInv(peer, msg);
-      case 'getdata':
-        return this.onGetData(peer, msg);
       case 'block':
         return this.onBlockMsg(peer, msg);
       case 'tx':
@@ -777,13 +1698,6 @@ export class P2P implements NetControl {
         return this.onCheckpoint(peer, msg);
       case 'cert':
         return this.onCert(peer, msg);
-      case 'getpeers':
-        return this.send(peer, {
-          type: 'peers',
-          peers: [...this.peerSet]
-            .filter((p) => p !== peer && p.ready && p.listenPort)
-            .map((p) => ({ host: p.host, port: p.listenPort })),
-        });
       case 'peers':
         return this.onPeers(msg);
     }
@@ -798,7 +1712,14 @@ export class P2P implements NetControl {
     peer.ready = true;
     peer.helloAt = ++this.serveSeq;
     this.slowFromKey(peer);
+    const key = this.farBillKey(peer);
+    const pace = key === null ? undefined : this.paceKeys.get(key);
+    if (pace !== undefined) {
+      peer.tried = true;
+      peer.pace = pace;
+    }
     peer.height = msg.height;
+    peer.claimed = msg.height;
     // Only a block id is kept: it is shown on /peers and remembered per peer.
     peer.tipId = typeof msg.tipId === 'string' && /^[0-9a-f]{64}$/.test(msg.tipId) ? msg.tipId : null;
     if (typeof msg.listenPort === 'number' && msg.listenPort > 0 && msg.listenPort < 65536) peer.listenPort = msg.listenPort;
@@ -810,6 +1731,7 @@ export class P2P implements NetControl {
     if (cert) this.sendKnown(peer, 'cert', toHex(serializeCert(cert)), 'cert:');
     const cp = this.chain.latestCheckpoint();
     if (cp) this.sendKnown(peer, 'checkpoint', toHex(serializeCheckpoint(cp)), 'cp:');
+    peer.peersDue = 1;
     this.send(peer, { type: 'getpeers' });
 
     if (peer.height > this.chain.tip().height && !this.syncing()) {
@@ -828,7 +1750,7 @@ export class P2P implements NetControl {
   }
 
   private sendKnown(peer: Peer, type: string, hex: string, prefix: string): void {
-    peer.remember(prefix + hex);
+    peer.remember(knownKey(prefix, hex));
     this.send(peer, { type, hex });
   }
 
@@ -841,7 +1763,15 @@ export class P2P implements NetControl {
     this.clearResume(peer);
     peer.wants = null;
     peer.syncedAt = ++this.serveSeq;
-    peer.sync = { from, back: 1, timer: null, movedAt: Date.now(), paid: false };
+    peer.tried = true;
+    peer.sync = { from, back: 1, timer: null, movedAt: Date.now(), paid: false, windowAt: Date.now(), windowStored: 0 };
+    // The first blocks of a sync are not here yet: the hold on transfer asks starts
+    // now, but a start counts for this at most once per SYNC_TX_START_MS, so peers
+    // that open sync after sync and deliver nothing hold the node 5 s a minute at most.
+    if (Date.now() - this.syncStartHoldAt >= SYNC_TX_START_MS) {
+      this.syncStartHoldAt = Date.now();
+      this.syncStoredAt = Math.max(this.syncStoredAt, this.syncStartHoldAt);
+    }
     this.log(`sync-start ${peer.label()} from=${peer.sync.from} peerHeight=${peer.height}`);
     this.requestBlocks(peer, peer.sync);
   }
@@ -984,28 +1914,13 @@ export class P2P implements NetControl {
   // Waiting peers are left out of that choice. One of them gets its turn when
   // the budget has room, and when a normal sync could start too, the two kinds
   // take turns so neither keeps the other out.
+  // Round 7 (H6): the height a peer claims here is Peer.claimed, and peers this
+  // node dialed from its --connect list or from the keep list come first.
   private syncFromAnotherPeer(): void {
     if (this.stopped || this.syncing()) return;
     const tipHeight = this.chain.tip().height;
-    const now = Date.now();
-    let best: Peer | null = null;
-    let slow: Peer | null = null;
-    let pruned: Peer | null = null;
-    for (const p of this.peerSet) {
-      if (!p.ready || p.wait || p.socket.destroyed) continue;
-      // A peer that showed a block we could not place is a choice like a taller one.
-      if (!p.wants && (p.refused || p.height <= tipHeight)) continue;
-      if (p.wants?.from !== undefined ? p.lowest > p.wants.from : !this.canServe(p)) {
-        pruned = p;
-        continue;
-      }
-      if (p.slowUntil > now) {
-        if (!slow || this.servedBefore(p, slow)) slow = p;
-        continue;
-      }
-      if (!best || this.servedBefore(p, best)) best = p;
-    }
-    if (!best) best = slow;
+    const { slow, pruned, ...c } = this.candidates(null);
+    const best = c.best ?? slow;
     const waiter = this.nextWaiter(this.farKind);
     let resume = false;
     if (waiter) {
@@ -1027,6 +1942,37 @@ export class P2P implements NetControl {
     }
   }
 
+  // The peers a normal sync can go to, but not this one: the best of those not
+  // marked slow, the best of those marked slow, and one that is pruned too far.
+  private candidates(but: Peer | null): { best: Peer | null; slow: Peer | null; pruned: Peer | null } {
+    const tipHeight = this.chain.tip().height;
+    const now = Date.now();
+    const keep = this.keepKeys();
+    let best: Peer | null = null;
+    let slow: Peer | null = null;
+    let pruned: Peer | null = null;
+    let bestOurs = false;
+    for (const p of this.peerSet) {
+      if (p === but || !p.ready || p.wait || p.sync || p.socket.destroyed) continue;
+      // A peer that showed a block we could not place is a choice like a taller one.
+      if (!p.wants && (p.refused || p.claimed <= tipHeight)) continue;
+      if (p.wants?.from !== undefined ? p.lowest > p.wants.from : !this.canServe(p)) {
+        pruned = p;
+        continue;
+      }
+      if (p.slowUntil > now) {
+        if (!slow || this.servedBefore(p, slow)) slow = p;
+        continue;
+      }
+      const ours = this.isOurs(p, keep);
+      if (!best || (ours && !bestOurs) || (ours === bestOurs && this.servedBefore(p, best))) {
+        best = p;
+        bestOurs = ours;
+      }
+    }
+    return { best, slow, pruned };
+  }
+
   private servedBefore(p: Peer, q: Peer): boolean {
     const a = Math.max(p.helloAt, p.syncedAt);
     const b = Math.max(q.helloAt, q.syncedAt);
@@ -1039,13 +1985,72 @@ export class P2P implements NetControl {
     const count = typeof msg.count === 'number' ? Math.max(0, Math.min(SYNC_BATCH, Math.floor(msg.count))) : SYNC_BATCH;
     const out: string[] = [];
     let size = 0;
-    for (const b of this.chain.blocksFrom(from, count)) {
+    // As chain.blocksFrom, one block at a time, so a block that does not read back from this
+    // node's damaged store ends the batch before it. The asker is not blamed: it gets the blocks
+    // below it, then an empty answer, ends its sync here and syncs from another peer.
+    const end = Math.min(this.chain.tip().height, from + count - 1);
+    for (let h = from < this.chain.lowestBlock() ? end + 1 : from; h <= end; h++) {
+      const b = this.served(() => this.chain.blockAt(h));
+      if (!b) break;
       const hex = toHex(serializeBlock(b));
       if (out.length > 0 && size + hex.length > BLOCKS_REPLY_BUDGET) break;
       out.push(hex);
       size += hex.length + 3;
     }
+    // Each block read costs the asker a read token, the line itself paid one.
+    peer.tokens -= Math.max(0, out.length - 1);
+    this.serveOf(peer).block -= size;
     this.send(peer, { type: 'blocks', blocks: out, lowestBlock: this.chain.lowestBlock() });
+    // At most one blocks answer is open: the next line waits for its drain.
+    if (peer.drainWait) peer.answerOpen = true;
+  }
+
+  // Runs a read of a block for a peer. Damage to this node's store is never the asker's fault:
+  // the read gives undefined, the peer is not dropped, banned or scored, and one loud line names
+  // the block, at most once a minute per block. The reads take only a checked id or a height, so
+  // any error of theirs is this node's own trouble.
+  private served<T>(read: () => T | undefined): T | undefined {
+    try {
+      return read();
+    } catch (e) {
+      if (e instanceof StoreDamage) this.damage(e.id, `block ${e.id} at height ${e.height} is not served to peers`, e);
+      else this.damage('block', 'a block is not served to peers', e);
+      return undefined;
+    }
+  }
+
+  // A waiting or mined transfer, for a peer or a timer of this file. undefined as well when the
+  // stored row does not read back (PP4). The chain has said so then (StoreDamage), anything else
+  // is said here.
+  private txOf(id: string): ReturnType<NodeChain['tx']> {
+    try {
+      return this.chain.tx(fromHex(id));
+    } catch (e) {
+      if (!(e instanceof StoreDamage)) this.damage(id, `transfer ${id} is not served to peers`, e);
+      return undefined;
+    }
+  }
+
+  // Whether this node holds the transfer. A damaged row is held too: the node would not take the
+  // transfer again, so it is not asked for.
+  private holdsTx(id: string): boolean {
+    try {
+      const key = fromHex(id);
+      return this.chain.hasTx ? this.chain.hasTx(key) : this.chain.tx(key) !== undefined;
+    } catch (e) {
+      if (!(e instanceof StoreDamage)) this.damage(id, `transfer ${id} is not asked for`, e);
+      return true;
+    }
+  }
+
+  private damage(key: string, what: string, e: unknown): void {
+    const now = Date.now();
+    const last = this.damageLogged.get(key);
+    if (last !== undefined && now - last < 60_000) return;
+    this.damageLogged.delete(key);
+    this.damageLogged.set(key, now);
+    if (this.damageLogged.size > 1024) this.damageLogged.delete(this.damageLogged.keys().next().value!);
+    this.log(`STORE-DAMAGED ${what}: ${(e as Error)?.message}. Restore this node's data folder or sync it again.`);
   }
 
   private onBlocks(peer: Peer, msg: Msg): void {
@@ -1104,6 +2109,7 @@ export class P2P implements NetControl {
     let fresh = 0;
     let paid = 0;
     let moved = false;
+    let stored = 0;
     // Paid since the last stored block of this batch.
     let paidNow = false;
     for (let i = 0; i < blocks.length; i++) {
@@ -1130,6 +2136,8 @@ export class P2P implements NetControl {
       if (r.status === 'accepted') {
         moved = true;
         paidNow = false;
+        stored++;
+        this.stored(peer, r, b.header.height);
       }
       if (r.status === 'rejected' && REFUSAL_CODES.has(r.code)) {
         this.log(`sync-refused ${peer.label()} block at height ${b.header.height}: ${r.code}`);
@@ -1178,7 +2186,139 @@ export class P2P implements NetControl {
     sync.back = 1;
     if (this.turnOver(peer, sync)) return;
     if (this.stalled(peer, sync)) return;
+    if (this.shortAnswer(peer, sync, msg.blocks as unknown[], last.header.height)) return;
+    if (this.movePlace(peer, stored)) return;
+    if (this.outpaced(peer, sync, stored)) return;
     this.requestBlocks(peer, sync);
+  }
+
+  // A block from this peer was stored. A new tip from it raises the height it
+  // claims for the sync place, and the peer was useful.
+  private stored(peer: Peer, r: AcceptResult, height: number): void {
+    this.useful(peer);
+    if (r.status === 'accepted' && r.newTip && height > peer.claimed) peer.claimed = height;
+    if (r.status === 'accepted' && r.newTip && peer.sync) this.syncStoredAt = Date.now();
+  }
+
+  // Milliseconds left of the hold on transfer asks (see SYNC_TX_QUIET_MS).
+  private txHoldLeft(): number {
+    if (!this.syncing()) return 0;
+    return Math.max(0, SYNC_TX_QUIET_MS - (Date.now() - this.syncStoredAt));
+  }
+
+  private txHoldLater(ms: number): void {
+    if (this.txHoldTimer !== null || this.stopped) return;
+    const t = setTimeout(() => {
+      this.timers.delete(t);
+      this.txHoldTimer = null;
+      for (const p of this.peerSet) if (p.ready && (p.txWant.size > 0 || p.txAsked.size > 0)) this.askTxs(p);
+    }, ms + 1);
+    this.txHoldTimer = t;
+    this.timers.add(t);
+  }
+
+  // The rules below hold for a normal sync. A turn, and a sync that weighs a
+  // far fork, keep the far rules alone (stalled, turnOver, cut).
+  private normalSync(peer: Peer): boolean {
+    return this.turn !== peer && !this.chain.weighing(peer.slot);
+  }
+
+  // A short answer (round 7, H6): fewer blocks than were asked for, not cut for
+  // its size, and short of the height the peer claims. An honest peer answers in
+  // full up to its tip. The peer is marked slow as when its sync stalls, with
+  // no fault, and the sync goes on from another peer. When no other peer can
+  // serve, the slow peer is asked again from where it stood.
+  private shortAnswer(peer: Peer, sync: SyncState, hexes: unknown[], top: number): boolean {
+    if (!this.normalSync(peer) || hexes.length >= SYNC_BATCH || top >= peer.claimed) return false;
+    let size = 0;
+    for (const h of hexes) size += String(h).length + 3;
+    if (size + MAX_BLOCK_CHARS > BLOCKS_REPLY_BUDGET) return false;
+    this.markSlow(peer, sync.from);
+    this.log(`sync-short ${peer.label()} sent ${hexes.length} blocks up to ${top}, it claims ${peer.claimed}`);
+    this.endSync(peer);
+    this.syncFromAnotherPeer();
+    return true;
+  }
+
+  // The place goes where blocks come fastest (round 7, H6c). After each batch
+  // of a normal sync the holder's pace is noted. A candidate for the place that
+  // is not slow and has never held it gets it for a batch, the node's own
+  // dialed and kept peers first. Otherwise the place moves only to a candidate
+  // whose last pace was at least twice as good, so two peers of like speed do
+  // not swap it back and forth. This is no fault: the holder stays a candidate.
+  private movePlace(peer: Peer, stored: number): boolean {
+    if (!this.normalSync(peer)) return false;
+    if (stored > 0) this.notePace(peer, (Date.now() - peer.askedAt) / stored);
+    const next = this.fasterCandidate(peer);
+    if (!next) return false;
+    this.log(`sync-move ${peer.label()} gives the place to ${next.label()}, ${next.tried ? `${next.pace!.toFixed(1)} ms a block against ${peer.pace?.toFixed(1)}` : 'not tried yet'}`);
+    this.endSync(peer);
+    this.startSync(next, next.wants?.from);
+    return true;
+  }
+
+  private fasterCandidate(holder: Peer): Peer | null {
+    const tipHeight = this.chain.tip().height;
+    const now = Date.now();
+    const keep = this.keepKeys();
+    let fresh: Peer | null = null;
+    let freshOurs = false;
+    let fast: Peer | null = null;
+    for (const p of this.peerSet) {
+      if (p === holder || !p.ready || p.wait || p.sync || p.socket.destroyed || p.slowUntil > now) continue;
+      if (!p.wants && (p.refused || p.claimed <= tipHeight)) continue;
+      if (p.wants?.from !== undefined ? p.lowest > p.wants.from : !this.canServe(p)) continue;
+      if (!p.tried) {
+        const ours = this.isOurs(p, keep);
+        if (!fresh || (ours && !freshOurs) || (ours === freshOurs && this.servedBefore(p, fresh))) {
+          fresh = p;
+          freshOurs = ours;
+        }
+      } else if (p.pace !== null && (!fast || p.pace < fast.pace!)) {
+        fast = p;
+      }
+    }
+    if (fresh) return fresh;
+    if (fast && holder.pace !== null && 2 * fast.pace! <= holder.pace) return fast;
+    return null;
+  }
+
+  // The pace is also kept under the address key, for at most SLOW_KEYS keys, so a
+  // peer that dials again is not new to the place.
+  private notePace(peer: Peer, ms: number): void {
+    peer.pace = ms;
+    const key = this.farBillKey(peer);
+    if (key === null) return;
+    if (this.paceKeys.size >= SLOW_KEYS) this.paceKeys.delete(this.paceKeys.keys().next().value!);
+    this.paceKeys.delete(key);
+    this.paceKeys.set(key, ms);
+  }
+
+  // The pace rule (round 7, H6). Each window of one sync timeout, a sync must
+  // store at least SYNC_BATCH blocks or bring the node level with every other
+  // candidate for the place. When it does not and another peer can take the
+  // place, or a peer waits for the far budget, the holder is marked slow, with
+  // no fault, and the place moves on. The holder may get it back later.
+  private outpaced(peer: Peer, sync: SyncState, stored: number): boolean {
+    if (!this.normalSync(peer)) return false;
+    const now = Date.now();
+    if (sync.windowAt === undefined) {
+      sync.windowAt = now;
+      sync.windowStored = 0;
+    }
+    sync.windowStored = (sync.windowStored ?? 0) + stored;
+    if (now - sync.windowAt < this.syncTimeout()) return false;
+    const fast = sync.windowStored >= SYNC_BATCH;
+    sync.windowAt = now;
+    sync.windowStored = 0;
+    if (fast) return false;
+    const other = this.candidates(peer).best ?? this.nextWaiter('age');
+    if (!other) return false;
+    this.markSlow(peer, sync.from);
+    this.log(`sync-outpaced ${peer.label()} stored too few blocks in ${this.syncTimeout()} ms, ${other.label()} can serve`);
+    this.endSync(peer);
+    this.syncFromAnotherPeer();
+    return true;
   }
 
   // The turn ends, and the holder's sync goes on as a normal sync.
@@ -1279,6 +2419,8 @@ export class P2P implements NetControl {
     const ms = performance.now() - t0;
     // A block this slot has weighed before is answered from its list of ids.
     // farWork is false for it, and it costs next to nothing, so it is billed nowhere.
+    // From auxSwitchHeight on a near block (W6) is far fork work as well (chain.farWork,
+    // round 6), so it is gated, paid and billed here like a far one.
     const weighed = r.status === 'weighed' && r.refetchFrom === undefined && (gate.far || r.started === true);
     const tooLong = r.status === 'rejected' && r.code === 'fork-too-long';
     const paid = gate.far || gate.orphan || weighed || tooLong || r.status === 'orphan';
@@ -1359,11 +2501,27 @@ export class P2P implements NetControl {
     return peer.wait === null && this.nextWaiter('age') === null;
   }
 
-  // The header's own puzzle, against the difficulty it claims.
-  private puzzleOk(h: BlockHeader): boolean {
+  // The block's own work against the difficulty its header claims, through the one work check.
+  // For a merge mined block the proof must commit to the block id. The cache is keyed by the
+  // block id for both kinds of block, and an id goes in only after its work passed. So one id
+  // costs one work check however often it is sent and with whatever proof, and variants of one
+  // id cannot push other entries out. A cached id that comes with another proof gains nothing
+  // here: the header, and so its height and difficulty, are those that were checked, the block
+  // is not kept at this gate, and acceptBlock checks the proof it travels with in full.
+  private puzzleOk(block: Block): boolean {
+    const h = block.header;
+    const proof = block.auxpow;
     const key = toHex(blockId(h));
     if (this.puzzled.has(key)) return true;
-    if (!powMeetsTarget(powHash(this.chain.params, h), h.difficulty)) return false;
+    // The checks keepOrphan runs before its work check, so a header no valid block can have (no
+    // work floor, a time or nonce of 2^32 or more) is refused here too and raises no height.
+    try {
+      headerFloorCheck(this.chain.params, h);
+    } catch (err) {
+      if (err instanceof ConsensusError) return false;
+      throw err;
+    }
+    if (!workOk(this.chain.params, h, proof)) return false;
     this.puzzled.add(key);
     if (this.puzzled.size > PUZZLED_LIMIT) this.puzzled.delete(this.puzzled.keys().next().value!);
     return true;
@@ -1378,7 +2536,7 @@ export class P2P implements NetControl {
   private defer(peer: Peer, block: Block, checked = false): void {
     const h = block.header;
     if (!peer.wait) {
-      if (!checked && !this.puzzleOk(h)) return this.refuseBlock(peer, h.height, 'bad-pow');
+      if (!checked && !this.puzzleOk(block)) return this.refuseBlock(peer, h.height, 'bad-pow');
       peer.wait = { from: h.height, difficulty: h.difficulty, since: Date.now(), order: this.farOrder++ };
     }
     if (peer.sync) this.endSync(peer);
@@ -1480,7 +2638,9 @@ export class P2P implements NetControl {
     const key = this.farBillKey(peer);
     const limit = this.opts.parkSlots ?? PARK_LIMIT;
     const banned = key !== null && (this.banned.get(key) ?? 0) > Date.now();
-    if (key === null || limit <= 0 || this.stopped || banned || !this.chain.weighing(peer.slot)) {
+    // A near fork (W6) is cheap to start, so it is never parked: it ends when its peer leaves.
+    const near = (peer.slot.probe as { near?: boolean } | null)?.near === true;
+    if (key === null || limit <= 0 || this.stopped || banned || !this.chain.weighing(peer.slot) || near) {
       this.chain.releaseFork(peer.slot);
       return;
     }
@@ -1593,40 +2753,22 @@ export class P2P implements NetControl {
     else this.drop(peer, reason);
   }
 
+  // The ids are looked up one by one in idStep, each paid with a read token.
   private onInv(peer: Peer, msg: Msg): void {
-    const blockIds = hexList(msg.blockIds);
-    const txIds = hexList(msg.txIds);
-    const wantBlocks: string[] = [];
-    const wantTxs: string[] = [];
-    for (const id of blockIds) {
-      peer.remember('block:' + id);
-      if (this.chain.hasBlock(fromHex(id))) continue;
-      peer.refused = false;
-      wantBlocks.push(id);
-    }
-    for (const id of txIds) {
-      peer.remember('tx:' + id);
-      if (!this.chain.tx(fromHex(id))) wantTxs.push(id);
-    }
-    if (wantBlocks.length || wantTxs.length) this.send(peer, { type: 'getdata', blockIds: wantBlocks, txIds: wantTxs });
+    const blocks = hexList(msg.blockIds);
+    const txs = hexList(msg.txIds);
+    if (blocks.length > 0) peer.blockLooks.push({ type: 'inv', blockIds: blocks, txIds: [] });
+    // A line that mixes block ids with transfer ids (no honest node of either version
+    // sends one) pays its transfer ids and its line out of the block id bucket too.
+    if (blocks.length > 0 && txs.length > 0) peer.blockIdTokens -= txs.length + 2;
+    if (txs.length > 0) peer.looks.push({ type: 'inv', blockIds: [], txIds: txs });
   }
 
-  private onGetData(peer: Peer, msg: Msg): void {
-    const blockIds = hexList(msg.blockIds);
-    const txIds = hexList(msg.txIds);
-    for (const id of blockIds) {
-      // A peer let go for not reading costs no more lookups.
-      if (peer.socket.destroyed) return;
-      const found = this.chain.blockById(fromHex(id));
-      if (!found) continue;
-      peer.remember('block:' + id);
-      this.send(peer, { type: 'block', hex: toHex(serializeBlock(found.block)) });
-    }
-    for (const id of txIds) {
-      if (peer.socket.destroyed) return;
-      const found = this.chain.tx(fromHex(id));
-      if (found) this.send(peer, { type: 'tx', hex: toHex(serializeTx(found.tx)) });
-    }
+  private onGetPeers(peer: Peer): void {
+    this.send(peer, {
+      type: 'peers',
+      peers: [...this.peerSet].filter((p) => p !== peer && p.ready && p.listenPort).map((p) => ({ host: p.host, port: p.listenPort })),
+    });
   }
 
   private onBlockMsg(peer: Peer, msg: Msg): void {
@@ -1644,7 +2786,7 @@ export class P2P implements NetControl {
       // is checked first, so a header with no work buys nothing: no wait, no
       // height and no sync. It is refused like any block with a bad puzzle.
       const h = block.header;
-      if (!this.puzzleOk(h)) return this.refuseBlock(peer, h.height, 'bad-pow');
+      if (!this.puzzleOk(block)) return this.refuseBlock(peer, h.height, 'bad-pow');
       if (h.height > peer.height) peer.height = h.height;
       if (gate.far) return this.defer(peer, block, true);
       // A block with no known parent. As with any such block the peer is asked for what we lack.
@@ -1655,6 +2797,7 @@ export class P2P implements NetControl {
     const { r } = this.offer(peer, block, gate);
     // A far fork start counted in offer may have ended in a ban.
     if (peer.socket.destroyed) return;
+    if (r.status === 'accepted') this.stored(peer, r, block.header.height);
     if (r.status === 'rejected' && REFUSAL_CODES.has(r.code)) {
       peer.refused = true;
       return;
@@ -1676,29 +2819,49 @@ export class P2P implements NetControl {
   }
 
   private onTxMsg(peer: Peer, msg: Msg): void {
+    // A line that got past lineGate with another head is checked here too.
+    if (!this.owesTx(peer)) throw new PeerFault('a transfer it was not asked for');
     const tx = parseTx(fromHex(String(msg.hex)));
-    peer.remember('tx:' + toHex(txId(tx)));
+    const id = toHex(txId(tx));
+    const ask = peer.txAsked.get(id) ?? peer.txLate.get(id);
+    if (!ask) throw new PeerFault('a transfer whose id it was not asked for');
+    peer.remember('tx:' + id);
+    peer.txOut.delete(id);
+    this.answered(peer, id, ask);
     const r = this.chain.addTx(tx);
-    if (r.status === 'rejected' && PEER_FAULT_TX_CODES.has(r.code)) this.drop(peer, `invalid transaction: ${r.code}`);
+    if (r.status !== 'rejected') {
+      peer.txMisses = 0;
+      peer.txSlowTokens = Math.min(TX_SLOW_BURST, peer.txSlowTokens + 1);
+      if (r.status === 'accepted') this.useful(peer);
+      this.settleTx(id);
+    } else if (PEER_FAULT_TX_CODES.has(r.code)) {
+      this.settleTx(id);
+      return this.drop(peer, `invalid transaction: ${r.code}`);
+    } else {
+      this.refused(peer, id, tx, r.code);
+    }
+    this.askTxs(peer);
   }
 
   private onCheckpoint(peer: Peer, msg: Msg): void {
     const hex = String(msg.hex).toLowerCase();
-    peer.remember('cp:' + hex);
+    const key = knownKey('cp:', hex);
+    peer.remember(key);
     const result = this.chain.addCheckpoint(parseCheckpoint(fromHex(hex)));
     // An honest peer relays a checkpoint only after it has checked the signature itself.
     if (result === 'bad-signature') return this.drop(peer, 'checkpoint with a bad signature');
     if (result === 'accepted' || result === 'pending') {
-      this.broadcast({ type: 'checkpoint', hex }, 'cp:' + hex);
+      this.broadcast({ type: 'checkpoint', hex }, key);
     }
   }
 
   private onCert(peer: Peer, msg: Msg): void {
     const hex = String(msg.hex).toLowerCase();
-    peer.remember('cert:' + hex);
+    const key = knownKey('cert:', hex);
+    peer.remember(key);
     const result = this.chain.addCert(parseCert(fromHex(hex)));
     if (result === 'bad-signature') return this.drop(peer, 'certificate with a bad signature');
-    if (result === 'accepted') this.broadcast({ type: 'cert', hex }, 'cert:' + hex);
+    if (result === 'accepted') this.broadcast({ type: 'cert', hex }, key);
   }
 
   private onPeers(msg: Msg): void {
@@ -1713,8 +2876,462 @@ export class P2P implements NetControl {
     }
   }
 
+  // ---- transaction relay (round 8) ----
+
+  // A new transaction goes into each peer's queue, not onto the wire. A block
+  // inv is written at once (announce), so it never waits behind these.
+  private announceTx(id: string, key: string): void {
+    this.settleTx(id);
+    const t = this.txGaps.size > 0 ? this.txOf(id) : undefined;
+    if (t) this.releaseGaps(toHex(txSender(t.tx)));
+    for (const p of this.peerSet) {
+      if (!p.ready || p.known.has(key)) continue;
+      p.remember(key);
+      if (p.txOut.size >= TX_QUEUE_IDS) p.txOut.delete(p.txOut.values().next().value!);
+      p.txOut.add(id);
+      this.txLater(p);
+    }
+  }
+
+  private txLater(peer: Peer): void {
+    if (peer.txTimer !== null || this.stopped || peer.socket.destroyed) return;
+    const t = setTimeout(() => {
+      this.timers.delete(t);
+      peer.txTimer = null;
+      this.flushTx(peer);
+    }, TX_INV_MS);
+    peer.txTimer = t;
+    this.timers.add(t);
+  }
+
+  // One list of at most TX_INV_IDS ids, at most every TX_INV_MS, under TX_LOW_MARK.
+  private flushTx(peer: Peer): void {
+    if (peer.txTimer !== null || peer.socket.destroyed || this.stopped || peer.txOut.size === 0) return;
+    if (peer.socket.writableLength < TX_LOW_MARK) {
+      const ids: string[] = [];
+      const gone: string[] = [];
+      for (const id of peer.txOut) {
+        // An id that left the waiting list (mined or evicted) is not announced (round 8c, i).
+        const f = this.txOf(id);
+        if (!f || f.height !== null) gone.push(id);
+        else ids.push(id);
+        if (ids.length >= TX_INV_IDS || gone.length >= 4 * TX_INV_IDS) break;
+      }
+      for (const id of ids) peer.txOut.delete(id);
+      for (const id of gone) peer.txOut.delete(id);
+      if (ids.length > 0) this.send(peer, { type: 'inv', blockIds: [], txIds: ids });
+    }
+    if (peer.txOut.size > 0) this.txLater(peer);
+  }
+
+  // Ids a peer offered that we lack. Each peer keeps its own offers until the transfer is here or
+  // refused, so an announcer that never answers only delays it (PP12, PP17). At most TX_WINDOW
+  // ids are asked of one peer at a time (round 8, g).
+  private wantTxs(peer: Peer, ids: string[]): void {
+    for (const id of ids) {
+      this.noteOffer(peer, id);
+      // An id that came before its turn waits for the nonces before it (PP1), and one this peer
+      // was asked for already waits for its answer.
+      if (this.txGaps.has(id) || peer.txAsked.has(id) || peer.txLate.get(id)?.open) continue;
+      peer.txWant.add(id);
+    }
+    this.askTxs(peer);
+  }
+
+  private noteOffer(peer: Peer, id: string): void {
+    if (peer.txOffers.has(id)) return;
+    if (peer.txOffers.size >= TX_QUEUE_IDS) this.forgetOffer(peer, peer.txOffers.values().next().value!);
+    peer.txOffers.add(id);
+    const list = this.txAnnouncers.get(id);
+    if (list) list.push(peer);
+    else this.txAnnouncers.set(id, [peer]);
+  }
+
+  private forgetOffer(peer: Peer, id: string): void {
+    peer.txWant.delete(id);
+    if (!peer.txOffers.delete(id)) return;
+    const list = this.txAnnouncers.get(id)!;
+    list.splice(list.indexOf(peer), 1);
+    if (list.length > 0) return;
+    this.txAnnouncers.delete(id);
+    this.dropGap(id);
+  }
+
+  // The transfer is here or refused: nobody is asked for it any more. An answer to an open ask
+  // may still come and is no fault.
+  private settleTx(id: string): void {
+    for (const p of this.txAnnouncers.get(id) ?? []) {
+      p.txOffers.delete(id);
+      p.txWant.delete(id);
+    }
+    this.txAnnouncers.delete(id);
+    this.dropGap(id);
+    const flying = this.txInFlight.get(id);
+    if (!flying) return;
+    this.lateTx(flying, id);
+    this.askTxs(flying);
+  }
+
+  private askTxs(peer: Peer): void {
+    if (peer.socket.destroyed || this.stopped) return;
+    // A node whose sync is storing blocks asks for no transfers (SYNC_TX_QUIET_MS).
+    const hold = this.txHoldLeft();
+    if (hold > 0) return this.txHoldLater(hold);
+    const now = Date.now();
+    const wait = this.txAskMs();
+    // An ask with no answer in TX_ASK_MS goes to the other peers that offered the id (round 8c,
+    // ii). A late answer is no fault. Until it comes the ask keeps its place in this peer's window.
+    const again: string[] = [];
+    for (const [id, ask] of peer.txAsked) {
+      if (now - ask.at < wait) break;
+      this.lateTx(peer, id);
+      this.forgetOffer(peer, id);
+      peer.txMisses++;
+      again.push(id);
+    }
+    let room = 0;
+    if (peer.txWant.size > 0) room = Math.min(this.txRoom(peer, now, wait), Math.floor(this.slowTokens(peer, now)));
+    let list: string[] = [];
+    for (const id of peer.txWant) {
+      if (room <= 0) break;
+      peer.txWant.delete(id);
+      const flying = this.txInFlight.get(id);
+      if (flying) {
+        // It stays in this peer's offers. An ask at a peer that left asks unanswered is not
+        // waited for by a peer that answers its own.
+        if (flying === peer || flying.txMisses === 0 || peer.txMisses > 0 || peer.txPauseUntil > now) continue;
+        this.lateTx(flying, id);
+      }
+      if (this.rejectedTx.has(id) || this.holdsTx(id)) {
+        this.settleTx(id);
+        continue;
+      }
+      list.push(id);
+      peer.txAsked.set(id, { at: now, seq: ++peer.txAskSeq, open: true });
+      this.txInFlight.set(id, peer);
+      peer.txSlowTokens -= 1;
+      room--;
+      if (list.length >= MAX_LIST_IDS) {
+        this.send(peer, { type: 'getdata', blockIds: [], txIds: list });
+        list = [];
+      }
+    }
+    if (list.length > 0) this.send(peer, { type: 'getdata', blockIds: [], txIds: list });
+    if (again.length > 0) this.retryTxs(again);
+    this.askLater(peer, now, wait);
+  }
+
+  // Places free in the peer's window. Asks that timed out and may still be answered count. When
+  // they fill it and no transfer came from the peer for a whole ask timeout, one list is asked
+  // all the same: a peer sends nothing for a transfer it no longer has. All asks that wait for an
+  // answer together never pass TX_LATE_IDS, so none is forgotten.
+  private txRoom(peer: Peer, now: number, wait: number): number {
+    if (peer.txAsked.size + peer.txLateOpen >= TX_WINDOW) {
+      for (const a of peer.txLate.values()) {
+        if (!a.open || now - a.at < TX_LATE_MS) continue;
+        a.open = false;
+        peer.txLateOpen--;
+      }
+    }
+    const used = peer.txAsked.size + peer.txLateOpen;
+    if (used < TX_WINDOW) return TX_WINDOW - used;
+    if (peer.txLateOpen === 0 || now - peer.txLineAt < wait || used + TX_INV_IDS > TX_LATE_IDS) return 0;
+    peer.txLineAt = now;
+    return TX_INV_IDS;
+  }
+
+  // The asks a peer may be sent now by its slow rate, without a bound when it has none.
+  private slowTokens(peer: Peer, now: number): number {
+    if (peer.txPauseUntil <= now) return Infinity;
+    peer.txSlowTokens = Math.min(TX_SLOW_BURST, peer.txSlowTokens + ((now - peer.txSlowAt) * TX_SLOW_RATE) / 1000);
+    peer.txSlowAt = now;
+    return peer.txSlowTokens;
+  }
+
+  // One timer per peer: the oldest open ask runs out, a slow peer has a place again, or a full
+  // window may be tried again.
+  private askLater(peer: Peer, now: number, wait: number): void {
+    let ms = Infinity;
+    const first = peer.txAsked.values().next().value;
+    if (first) ms = first.at + wait - now;
+    if (peer.txWant.size > 0) {
+      const slow = peer.txPauseUntil > now && peer.txSlowTokens < 1;
+      ms = Math.min(ms, slow ? ((1 - peer.txSlowTokens) * 1000) / TX_SLOW_RATE : wait);
+    }
+    if (ms === Infinity || peer.socket.destroyed) return;
+    const due = now + Math.max(1, Math.ceil(ms));
+    if (peer.txAskTimer !== null) {
+      if (peer.txAskDue <= due) return;
+      clearTimeout(peer.txAskTimer);
+      this.timers.delete(peer.txAskTimer);
+    }
+    const t = setTimeout(() => {
+      this.timers.delete(t);
+      peer.txAskTimer = null;
+      this.askTxs(peer);
+    }, due - now);
+    peer.txAskTimer = t;
+    peer.txAskDue = due;
+    this.timers.add(t);
+  }
+
+  // Asks for these ids again, of the best peers that offered them: first those that are not slow,
+  // left no ask unanswered since their last good transfer and were useful, then those connected
+  // longest. The first one with room takes the ask, the others keep their offer.
+  private retryTxs(ids: string[]): void {
+    if (this.stopped) return;
+    const now = Date.now();
+    const peers = new Set<Peer>();
+    for (const id of ids) {
+      if (this.txInFlight.has(id) || this.rejectedTx.has(id)) continue;
+      for (const p of this.txAnnouncers.get(id) ?? []) {
+        if (p.socket.destroyed || !p.ready || p.txLate.get(id)?.open) continue;
+        p.txWant.add(id);
+        peers.add(p);
+      }
+    }
+    const rank = (p: Peer) => (p.txPauseUntil > now ? 4 : 0) + (p.txMisses > 0 ? 2 : 0) + (p.usefulAt === 0 ? 1 : 0);
+    for (const p of [...peers].sort((a, b) => rank(a) - rank(b) || a.connectedAt - b.connectedAt)) this.askTxs(p);
+  }
+
+  // The peer answered this ask. Both versions answer in the order of the asks, so what it was
+  // asked for before and did not send will not come. Those give their places back, and stay
+  // remembered as long as there is room.
+  private answered(peer: Peer, id: string, ask: TxAsk): void {
+    peer.txLineAt = Date.now();
+    peer.txAsked.delete(id);
+    if (peer.txLate.delete(id) && ask.open) peer.txLateOpen--;
+    if (this.txInFlight.get(id) === peer) this.txInFlight.delete(id);
+    if (peer.txLateOpen === 0) return;
+    for (const a of peer.txLate.values()) {
+      if (!a.open || a.seq > ask.seq) continue;
+      a.open = false;
+      peer.txLateOpen--;
+    }
+  }
+
+  private txAskMs(): number {
+    return Math.min(TX_ASK_MS, this.syncTimeout());
+  }
+
+  // An open ask becomes a late one: the id is free for others, the answer may still come.
+  private lateTx(peer: Peer, id: string): void {
+    if (this.txInFlight.get(id) === peer) this.txInFlight.delete(id);
+    const ask = peer.txAsked.get(id);
+    if (!ask) return;
+    peer.txAsked.delete(id);
+    if (peer.txLate.get(id)?.open) peer.txLateOpen--;
+    peer.txLate.delete(id);
+    if (peer.txLate.size >= TX_LATE_IDS) {
+      for (const [old, a] of peer.txLate) {
+        if (a.open) continue;
+        peer.txLate.delete(old);
+        break;
+      }
+    }
+    peer.txLate.set(id, ask);
+    peer.txLateOpen++;
+  }
+
+  // The peer owes a transfer: an ask to it is open, or one timed out or was met elsewhere.
+  private owesTx(peer: Peer): boolean {
+    return peer.txAsked.size > 0 || peer.txLate.size > 0;
+  }
+
+  // Each getblocks gets one answer, however late it comes.
+  private owesBlocks(peer: Peer): boolean {
+    return peer.asked > 0;
+  }
+
+  // The waiting list refused a transfer this peer was asked for (round 8c, P18).
+  private refused(peer: Peer, id: string, tx: Tx, code: string): void {
+    const sender = txSender(tx);
+    if ((code === 'bad-nonce' || code === 'unknown-key') && tx.nonce > this.chain.pendingNonce(sender)) {
+      this.noteGap(id, toHex(sender), tx.nonce, peer);
+    } else {
+      this.settleTx(id);
+      if (this.rejectedTx.size >= REJECTED_IDS) this.rejectedTx.delete(this.rejectedTx.values().next().value!);
+      this.rejectedTx.add(id);
+    }
+    const now = Date.now();
+    peer.rejectsAt.push(now);
+    while (peer.rejectsAt.length > TX_REJECT_LIMIT || now - peer.rejectsAt[0] > TX_REJECT_MS) peer.rejectsAt.shift();
+    if (peer.rejectsAt.length < TX_REJECT_LIMIT || peer.txPauseUntil > now) return;
+    peer.txPauseUntil = now + TX_PAUSE_MS;
+    peer.txSlowTokens = 0;
+    peer.txSlowAt = now;
+    this.log(`tx-pause ${peer.label()} ${TX_REJECT_LIMIT} of its transfers were refused in ${TX_REJECT_MS / 1000} s, at most ${TX_SLOW_RATE} a second are asked of it for ${TX_PAUSE_MS / 1000} s`);
+  }
+
+  // ---- transfers that came before their turn (PP1) ----
+
+  // Not a refusal for good: the transfer is asked for again once the nonces before it are here.
+  // Only its id is kept, with the peers that offered it.
+  private noteGap(id: string, sender: string, nonce: number, peer: Peer): void {
+    this.noteOffer(peer, id);
+    if (this.txGaps.has(id)) return;
+    const key = `${sender}:${nonce}`;
+    this.txGaps.set(id, key);
+    const ids = this.gapKeys.get(key);
+    if (ids) ids.push(id);
+    else this.gapKeys.set(key, [id]);
+  }
+
+  private dropGap(id: string): void {
+    const key = this.txGaps.get(id);
+    if (key === undefined) return;
+    this.txGaps.delete(id);
+    const ids = this.gapKeys.get(key)!;
+    ids.splice(ids.indexOf(id), 1);
+    if (ids.length === 0) this.gapKeys.delete(key);
+  }
+
+  // Runs inside the chain's own event for a transfer it took, so nothing may throw out of it.
+  // Gives back the sender's next nonce, 0 when it does not read.
+  private releaseGaps(sender: string): number {
+    try {
+      const next = this.chain.pendingNonce(fromHex(sender));
+      const ids: string[] = [];
+      for (let n = next; n < next + TX_GAP_RUN; n++) ids.push(...(this.gapKeys.get(`${sender}:${n}`) ?? []));
+      for (const id of ids) this.dropGap(id);
+      this.retryTxs(ids);
+      return next;
+    } catch (e) {
+      this.damage(sender, `account ${sender} does not read`, e);
+      return 0;
+    }
+  }
+
+  // A block moves nonces too. The waiting ids are looked at in steps after the block went out,
+  // so a long list holds nobody up.
+  private scanGaps(): void {
+    if (this.gapKeys.size === 0) return;
+    const running = this.gapScan !== null;
+    this.gapScan = this.gapKeys.keys();
+    if (!running) setImmediate(() => this.gapStep());
+  }
+
+  private gapStep(): void {
+    const scan = this.gapScan;
+    if (!scan || this.stopped) return;
+    const nexts = new Map<string, number>();
+    const keys: string[] = [];
+    for (let i = 0; i < TX_GAP_STEP; i++) {
+      const next = scan.next();
+      if (next.done) {
+        this.gapScan = null;
+        break;
+      }
+      keys.push(next.value);
+    }
+    for (const key of keys) {
+      const [sender, nonce] = key.split(':');
+      if (!nexts.has(sender)) nexts.set(sender, this.releaseGaps(sender));
+      // A nonce that was used: the transfer can never be taken.
+      if (Number(nonce) < nexts.get(sender)!) for (const id of [...(this.gapKeys.get(key) ?? [])]) this.settleTx(id);
+    }
+    if (this.gapScan) setImmediate(() => this.gapStep());
+  }
+
+  // A tx line from a peer that owes none: dropped unread, and a fault past UNASKED_TX_LIMIT.
+  private unaskedTx(peer: Peer): string {
+    const now = Date.now();
+    peer.unaskedAt.push(now);
+    while (peer.unaskedAt.length > 0 && now - peer.unaskedAt[0] > UNASKED_TX_MS) peer.unaskedAt.shift();
+    if (peer.unaskedAt.length > UNASKED_TX_LIMIT) return `sent ${peer.unaskedAt.length} transfers it was not asked for in ${UNASKED_TX_MS / 1000} s`;
+    return 'skip';
+  }
+
+  // Before the parse (round 8c, P18 and P19). 'skip': leave the line unread.
+  // A text: the fault. null: parse it. Every send of both versions puts the
+  // type first (JSON.stringify keeps the order of the object literal), so the
+  // head of an honest line names its type. A line with another head is not
+  // trusted for that: it is checked again after the parse (onTxMsg), or it is
+  // small.
+  private lineGate(peer: Peer, line: string): string | 'skip' | null {
+    if (!peer.ready) return line.length > DEPTH_CHECK_CHARS && tooDeep(line) ? `line nested deeper than ${MAX_DEPTH}` : null;
+    const isTx = line.startsWith('{"type":"tx",');
+    if (isTx && !this.owesTx(peer)) return this.unaskedTx(peer);
+    const isBlock = line.startsWith('{"type":"block",');
+    const isPeers = line.startsWith('{"type":"peers",');
+    if (line.length > SMALL_LINE_CHARS) {
+      const answer =
+        (isTx && line.length <= MAX_TX_CHARS) ||
+        (line.startsWith('{"type":"blocks",') && this.owesBlocks(peer)) ||
+        (isBlock && peer.blocksDue > 0) ||
+        (isPeers && peer.peersDue > 0 && line.length <= MAX_PEERS_CHARS);
+      if (!answer) return `line of ${line.length} characters that answers nothing it was asked`;
+    }
+    // The node asks once for peers, so a second answer is left unread (PP18). Block answers are
+    // counted, not timed: a late one is no fault (PP7), and one ask opens room for one answer.
+    if (isPeers) {
+      if (peer.peersDue <= 0) return 'skip';
+      peer.peersDue--;
+    }
+    if (isBlock && peer.blocksDue > 0) peer.blocksDue--;
+    if (line.length > DEPTH_CHECK_CHARS && tooDeep(line)) return `line nested deeper than ${MAX_DEPTH}`;
+    return null;
+  }
+
+  // Round 8c (iv): a peer whose full txAsks queue does not move for a sync timeout reads nothing.
+  private txStuckLater(peer: Peer): void {
+    if (peer.txStuckTimer !== null || this.stopped) return;
+    const written = peer.socket.bytesWritten;
+    const sent = this.sentBytes(peer);
+    const t = setTimeout(() => {
+      this.timers.delete(t);
+      peer.txStuckTimer = null;
+      if (peer.socket.destroyed || peer.txAsks.length < TX_ASK_QUEUE || peer.socket.writableLength < TX_LOW_MARK) return;
+      if (peer.socket.bytesWritten !== written || this.sentBytes(peer) !== sent) return;
+      this.part(peer, `does not read what it asked for, ${peer.txAsks.length} transfer asks wait`);
+    }, ASK_STUCK * this.syncTimeout());
+    peer.txStuckTimer = t;
+    this.timers.add(t);
+  }
+
+  private closeTx(peer: Peer): void {
+    const open: string[] = [];
+    for (const id of peer.txAsked.keys()) {
+      if (this.txInFlight.get(id) !== peer) continue;
+      this.txInFlight.delete(id);
+      open.push(id);
+    }
+    for (const id of [...peer.txOffers]) this.forgetOffer(peer, id);
+    peer.txAsked.clear();
+    peer.txLate.clear();
+    peer.txLateOpen = 0;
+    peer.txOut.clear();
+    peer.txAsks = [];
+    peer.txAskWork = null;
+    peer.blockLooks = [];
+    peer.blockWork = null;
+    for (const t of [peer.txTimer, peer.txAskTimer, peer.txStuckTimer, peer.serveTimer]) {
+      if (t === null) continue;
+      clearTimeout(t);
+      this.timers.delete(t);
+    }
+    peer.txTimer = null;
+    peer.txAskTimer = null;
+    peer.txStuckTimer = null;
+    peer.serveTimer = null;
+    // What it was asked for is asked of the others that offered it.
+    this.retryTxs(open);
+  }
+
+  // The next whole line announces or carries a block (round 8, d).
+  // The head of the first waiting line is looked at, with no search and no join.
+  private blockLineNext(peer: Peer): boolean {
+    const line = peer.lines[peer.lineAt];
+    if (line === undefined) return false;
+    // Only a block or blocks answer this node asked for, or a block announcement (round 8c, vii).
+    if (line.startsWith('{"type":"inv","blockIds":["')) return true;
+    if (line.startsWith('{"type":"blocks",')) return this.owesBlocks(peer);
+    return line.startsWith('{"type":"block",') && peer.blocksDue > 0;
+  }
+
   private announce(kind: 'block' | 'tx', id: string): void {
     const key = `${kind}:${id}`;
+    if (kind === 'tx') return this.announceTx(id, key);
     const inv = kind === 'block' ? { type: 'inv', blockIds: [id], txIds: [] } : { type: 'inv', blockIds: [], txIds: [id] };
     this.broadcast(inv, key);
   }

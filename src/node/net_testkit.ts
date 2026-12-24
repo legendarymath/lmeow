@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { randomBytes } from 'node:crypto';
+import { connect as tcpConnect } from 'node:net';
+import type { Socket } from 'node:net';
 import { blockId, genesisBlock, getParams, serializeCheckpoint, serializeCert, toHex, txId } from '../core/index.ts';
 import type { Account, Block, BlockHeader, Bytes, Checkpoint, CheckpointKeyCert, Params, Tx } from '../core/index.ts';
 import type { AcceptResult, CheckpointResult, NodeChain, Template, TxResult } from './api.ts';
@@ -240,5 +242,60 @@ export async function waitFor(cond: () => boolean, ms = 3000, what = 'condition'
   while (!cond()) {
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
     await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+export type RawMsg = Record<string, any> & { type: string };
+
+// A peer made by hand: it says hello and nothing else by itself. onMsg sees every line of the node.
+export class RawPeer {
+  readonly sock: Socket;
+  readonly got: RawMsg[] = [];
+  onMsg: (m: RawMsg) => void = () => {};
+  closed = false;
+  private parts: string[] = [];
+
+  private constructor(port: number, from: string) {
+    this.sock = tcpConnect({ host: '127.0.0.1', port, localAddress: from });
+    this.sock.setEncoding('utf8');
+    this.sock.setNoDelay(true);
+    this.sock.on('error', () => {});
+    this.sock.on('close', () => (this.closed = true));
+    this.sock.on('data', (c: string) => {
+      let at = 0;
+      for (let nl = c.indexOf('\n'); nl !== -1; nl = c.indexOf('\n', at)) {
+        const m = JSON.parse(this.parts.join('') + c.slice(at, nl)) as RawMsg;
+        this.parts = [];
+        at = nl + 1;
+        this.got.push(m);
+        this.onMsg(m);
+      }
+      if (at < c.length) this.parts.push(c.slice(at));
+    });
+  }
+
+  // Connects from a loopback address and says hello for a chain with this tip.
+  static async open(port: number, tip: { height: number; id: Bytes }, from = '127.0.0.1'): Promise<RawPeer> {
+    const p = new RawPeer(port, from);
+    p.send({ type: 'hello', magic: getParams('regtest').magic, version: 1, height: tip.height, tipId: toHex(tip.id), listenPort: 0, nodeId: toHex(randomBytes(16)), lowestBlock: 0 });
+    await waitFor(() => p.got.some((m) => m.type === 'getpeers'), 5000, 'the hello of the node');
+    return p;
+  }
+
+  send(m: RawMsg): void {
+    this.write(JSON.stringify(m) + '\n');
+  }
+
+  write(text: string): void {
+    if (!this.sock.destroyed) this.sock.write(text);
+  }
+
+  offer(ids: string[]): void {
+    for (let i = 0; i < ids.length; i += 16) this.send({ type: 'inv', blockIds: [], txIds: ids.slice(i, i + 16) });
+  }
+
+  // The transaction ids the node asked of this peer, in order.
+  asked(): string[] {
+    return this.got.filter((m) => m.type === 'getdata').flatMap((m) => m.txIds as string[]);
   }
 }

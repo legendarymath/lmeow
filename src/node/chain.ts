@@ -2,7 +2,18 @@ import { EventEmitter } from 'node:events';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   ConsensusError,
-  HEADER_BYTES,
+  GUARD_GRACE_T,
+  GUARD_STEP_T,
+  Writer,
+  auxEraAt,
+  auxVersion,
+  checkAuxSwitchHeight,
+  blockSize,
+  checkVersion,
+  checkWork,
+  difficultyStepEnd,
+  requiredDifficulty,
+  soloVersion,
   txSender,
   applyBlock,
   blockId,
@@ -19,14 +30,11 @@ import {
   medianTimePast,
   merkleRoot,
   minedSupplyAt,
-  nextDifficulty,
   parseBlock,
   parseCert,
   parseCheckpoint,
   parseHeader,
   parseTx,
-  powHash,
-  powMeetsTarget,
   serializeBody,
   serializeCert,
   serializeCheckpoint,
@@ -49,10 +57,11 @@ import type {
   Checkpoint,
   CheckpointKeyCert,
   Params,
+  StateDelta,
   StateReader,
   Tx,
 } from '../core/index.ts';
-import { STATUS_INVALID, STATUS_VALID, Store } from './store.ts';
+import { STATUS_INVALID, STATUS_VALID, Store, auxSum } from './store.ts';
 import type { UndoRecord } from './store.ts';
 import { Mempool } from './mempool.ts';
 import type { WatchEvent, WatchRecord } from '../checker/host.ts';
@@ -83,6 +92,11 @@ export interface ChainOptions {
   // wait in memory, and how many weighed blocks the node holds ids for in all.
   // The defaults are PROBE_BODY_BYTES and PROBE_BLOCKS. Tests use small values.
   farFork?: { bodyBytes?: number; blocks?: number };
+  // For tests only: how many bytes the results of checked side blocks may take (HELD_BYTES).
+  heldBytes?: number;
+  // Round 7b, for tests only: the two bounds of the template store (buildTemplate). The defaults
+  // are TEMPLATE_LISTS and TEMPLATE_BYTES. No command line flag sets them.
+  templateStore?: { lists?: number; bytes?: number };
 }
 
 export type AcceptResult =
@@ -125,6 +139,9 @@ export interface Template {
   header: BlockHeader;
   txs: Tx[];
   reward: bigint;
+  // The first timestamp at which the required difficulty is another one, or null when it never
+  // changes. Always null below auxSwitchHeight.
+  difficultyUntil: number | null;
 }
 
 interface Entry {
@@ -168,6 +185,11 @@ interface Probe {
   seen: number;
   // The id of the fork's first block, kept when the fork is retired and its ids are let go.
   first: Bytes | null;
+  // True for a near fork weighed under W6 (connect): it is stored once its work is above the tip's.
+  near?: boolean;
+  // Round 7: the value of tipEpoch when weigh last judged the fork against the tip. A block of the
+  // fork sent again after the tip changed has the fork judged again (acceptBlock, judge).
+  judged: number;
 }
 
 // The blocks of a far fork that showed its work while the node held only their
@@ -191,8 +213,33 @@ const ORPHAN_BYTES_LIMIT = 32 * 1024 * 1024;
 // is wide on purpose. From one block to the next the difficulty falls by a
 // third at most, and rises by 60/53 at most on main.
 const ORPHAN_DIFFICULTY_DIVISOR = 64n;
+// The work rule of isFar from auxSwitchHeight on: the replaced work times FAR_WORK_DEN must be more
+// than FAR_WORK_NUM times M2, so more than 35/4 = 8.75 times M2. Whole numbers only. Round 7: M2 is
+// the highest difficulty among the CONTEXT_HEADERS (91) headers the difficulty rule reads at the tip,
+// the tip and the 90 below it, each below the tip only while at most 35/4 of its own difficulty lies
+// on it (farRef). Before round 7 it was the tip's own difficulty, and one cheap tip after a guard cut
+// turned everything below it far at once (attacker G1c). M2 depends on the tip's own chain only, and
+// it is at least the tip's difficulty.
+// Why 35/4. The fastest climb raises the difficulty by at most r = 60/53 a block (dampedTime: a block
+// time of 1 s reads as 53 s, so the next difficulty is the last times 60/53). A run of blocks at that
+// climb sums to less than r/(r - 1) = 60/7 = 8.571 times its last block, however long it is. Any
+// factor above 60/7 therefore never calls a climbing run far: honest groups that each make blocks
+// faster than the network carries them (after a stall, or big pools at the switch block) still join
+// by most work. The factor 10 (maxReorgDepth) was habit. The slack between 60/7 and 10 let a miner
+// with most of the power replace the top 2 blocks with 2 tightly stamped ones and then rewrite 11
+// blocks for 1.21 times their work. With 35/4 that path costs at least 1.5 times at every depth.
+const FAR_WORK_NUM = 35n;
+const FAR_WORK_DEN = 4n;
+// Round 7, the reference of the work rule (farRef), called M2 in the report: the highest
+// difficulty among the CONTEXT_HEADERS headers of the window at the tip (the tip and the 90 below
+// it), where a header below the tip counts only while the work on top of it is at most
+// FAR_WORK_NUM / FAR_WORK_DEN times its own difficulty. So a heavy header stops counting once 8.75
+// times its weight lies on it, or when it leaves the window. It is never below the tip's difficulty.
+// It depends on the tip's own chain only. isFar, the weighing, switchTo and settledAt all use it.
 // How many ids of checked and not kept orphans the node remembers (see keepOrphan).
 const PASSED_ORPHAN_LIMIT = 2048;
+// How many senders an orphan remembers (see keepOrphan). Later senders past it are not noted.
+const ORPHAN_SENDERS = 8;
 // Far forks (spec section 6, Far forks). The blocks of one weighed fork wait in
 // memory up to this many bytes. Past it only their ids are kept.
 const PROBE_BODY_BYTES = 1024 * 1024;
@@ -205,6 +252,23 @@ const FORK_MEMO_LIMIT = 1024;
 // Signatures of certificates and checkpoints already checked, remembered by a hash of their bytes.
 const VERIFIED_LIMIT = 2048;
 const TEMPLATE_LIMIT = 4096;
+// Round 7 (H1, K2): the bound of the store of transaction lists for the current tip's templates. A
+// list handed out is never dropped before the tip changes. At the bound no new list is made, and an
+// ask gets the newest list: a valid template that only lacks the newest transactions.
+// Why these numbers. A new list is made at most once a second, and once every TEMPLATE_SLOW_S
+// seconds when the store is half full. So 256 lists take 4 minutes and the other 256 take 2 hours
+// 8 minutes: a stall of two hours with a busy waiting list does not reach the bound. The lists hold
+// the mempool's own transaction objects (pool.select), so each transfer is held once however many
+// lists name it. TEMPLATE_BYTES bounds the serialized bytes of the distinct transfers the lists of
+// this tip hold, those that left the mempool included: that is what the store can keep alive. A
+// list itself is an array of references, 8 bytes a transfer. Measured (MERGED_MINING_WP4_ROUND6.md,
+// Round 7): at the bound the store adds well under 256 MB to the process.
+const TEMPLATE_LISTS = 512;
+const TEMPLATE_BYTES = 96 * 1000 * 1000;
+const TEMPLATE_SLOW_S = 30;
+// W6: how many stored children off the best chain a block of the best chain takes before a
+// further side block on it is weighed and not stored.
+const SIDE_CHILDREN = 2;
 const BEST_CANDIDATES = 64;
 // Spec section 8, Pruning: the smallest number of newest blocks a pruned node keeps.
 export const PRUNE_KEEP_MIN = 20_160;
@@ -216,10 +280,65 @@ const PRUNE_REPORT_MS = 5000;
 const HASHRATE_WINDOW = 60;
 // The meta key that remembers the backupSwitchHeight a data folder was last run with.
 const SWITCH_MARKER = 'backupSwitchHeight';
+// The same for auxSwitchHeight.
+const AUX_SWITCH_MARKER = 'auxSwitchHeight';
 const FRESH_FOLDER = 'Start this node with a fresh data folder.';
 
 function rejected(code: string, message: string): AcceptResult {
   return { status: 'rejected', code, message };
+}
+
+// The result of a block that a switch applied without fault before a later block of the same branch
+// failed (fault NN2, 2026-12-23): what the ledger holds after it at every address it touches. It
+// follows from the block and the blocks below it alone, so it stays right whatever the tip is.
+interface Held {
+  // The block id in hex.
+  id: string;
+  height: number;
+  accounts: Map<string, Account>;
+  burns: string[];
+  // Address to the place in the block of the type 0 that stored its key.
+  keys: Map<string, number>;
+  bytes: number;
+  // The value of heldClock when a branch through this block was last looked at.
+  used: number;
+}
+
+// The bound of all held results together, counted as below. 90 full blocks, as many as a near fork
+// can hold after a stall, take about 53 MB. Past the bound the results least recently used go, of one
+// branch the highest first, and only the blocks that lost theirs are checked again.
+const HELD_BYTES = 64 * 1024 * 1024;
+const HELD_BLOCK_BYTES = 512;
+const HELD_ENTRY_BYTES = 256;
+// The bound of the ids of damaged transaction rows that were logged.
+const DAMAGE_LOGGED = 1024;
+
+// Stored bytes of this node that do not read back, or a stored proof that fails the work check.
+// It is damage to this node's disk, never a fault of a block or of a peer: a plain Error (no
+// ConsensusError), so no caller marks a block invalid and no peer is blamed. id is the block id in
+// hex, height its height when the stored header row still reads, else -1. For a damaged row of the
+// transaction index (tx, history) id is the transaction id and height the height in that row.
+export class StoreDamage extends Error {
+  readonly id: string;
+  readonly height: number;
+  constructor(id: string, height: number, message: string) {
+    super(message);
+    this.id = id;
+    this.height = height;
+  }
+}
+
+// The header checks that need no parent and no hashing: the version rule by height (below
+// auxSwitchHeight version 1 only), time and nonce below 2^32, and no less than the lowest
+// difficulty. keepOrphan and the peer gate (puzzleOk in p2p.ts) run it before the one work check,
+// so a header that no valid block can have buys no work check and no place. Throws ConsensusError.
+export function headerFloorCheck(params: Params, h: BlockHeader): void {
+  checkVersion(params, h);
+  if (h.timestamp >= 2 ** 32) throw new ConsensusError('time-over-u32', `timestamp ${h.timestamp} is not below 2^32`);
+  if (h.nonce >= 2n ** 32n) throw new ConsensusError('nonce-over-u32', `nonce ${h.nonce} is not below 2^32`);
+  if (h.difficulty < params.minDifficulty) {
+    throw new ConsensusError('bad-difficulty', `difficulty ${h.difficulty} is below the lowest difficulty ${params.minDifficulty}`);
+  }
 }
 
 function asRejection(err: unknown): AcceptResult {
@@ -232,6 +351,9 @@ export class ChainState extends EventEmitter {
   private readonly store: Store;
   private readonly clock: () => number;
   private readonly templateBytes: number;
+  // The bounds of the template store (ChainOptions.templateStore).
+  private readonly storeLists: number;
+  private readonly storeBytes: number;
   private readonly pruneKeep: number | undefined;
   private lowest: number;
   private readonly log: (line: string) => void;
@@ -246,8 +368,23 @@ export class ChainState extends EventEmitter {
   private readonly passedOrphans = new Set<string>();
   private readonly orphanSizes = new Map<string, number>();
   private orphanBytes = 0;
+  // Round 5, R1: the slots each orphan came from, at most ORPHAN_SENDERS. From auxSwitchHeight on,
+  // connectOrphans puts an orphan into a weighed fork only for a slot that sent it.
+  private readonly orphanFrom = new Map<string, Set<ForkSlot>>();
   // Templates built on the current tip only. Cleared whenever the tip changes.
-  private readonly templates = new Map<string, Tx[]>();
+  // Round 7 (H1, H2, K2): the transaction lists of the current tip's templates, by list id, oldest
+  // first. One list per transaction root (templateRoots). A template id is a list id and 4 bytes more.
+  private readonly templates = new Map<string, { txs: Tx[]; txRoot: Bytes; prevId: Bytes; height: number }>();
+  private readonly templateRoots = new Map<string, string>();
+  private templateBytesHeld = 0;
+  // The ids of the distinct transfers the lists hold, for templateBytesHeld.
+  private readonly templateTxs = new Set<string>();
+  // The newest list, the second the last new list was picked, and the pool's revision then.
+  private lastList: string | null = null;
+  private lastPick = -Infinity;
+  private lastPickRevision = -1;
+  // Grows with each transaction the pool takes, so a template ask after it may pick a new list.
+  private poolRevision = 0;
   private readonly checkpoints = new Map<number, Checkpoint>();
   private readonly certs = new Map<number, CheckpointKeyCert>();
   // Fixed checkpoints from the settings: height to block id. They need no signature and nothing drops them.
@@ -276,20 +413,34 @@ export class ChainState extends EventEmitter {
   private pinEpoch = 0;
   // Grows each time the best chain's last block is read again after a change.
   private tipEpoch = 0;
+  // farRef for the best chain's tip, as of tipEpoch.
+  private windowMemo: { epoch: number; id: Bytes; m: bigint } | null = null;
   // Block id to the height where its branch leaves the best chain. Emptied whenever the tip changes.
   private readonly forkMemo = new Map<string, number>();
   private readonly verified = new Set<string>();
+  // Results of side blocks that applied without fault, by block id (see Held).
+  private readonly held = new Map<string, Held>();
+  private heldTotal = 0;
+  private heldClock = 0;
+  private readonly heldLimit: number;
+  private readonly damageLogged = new Set<string>();
 
   private constructor(opts: ChainOptions) {
     super();
     this.watch = opts.watch;
+    // A bad merged mining switch height stops the node here, before the store opens and the
+    // marker is read, with a message that names the value. It never reaches a peer path.
+    checkAuxSwitchHeight(opts.params);
     this.params = opts.params;
     this.clock = opts.now ?? (() => Math.floor(Date.now() / 1000));
     this.templateBytes = opts.blockMaxBytes ?? TEMPLATE_BODY_BYTES;
     this.pruneKeep = opts.pruneKeep;
     this.log = opts.log ?? (() => {});
+    this.storeLists = opts.templateStore?.lists ?? TEMPLATE_LISTS;
+    this.storeBytes = opts.templateStore?.bytes ?? TEMPLATE_BYTES;
     this.farBodyBytes = opts.farFork?.bodyBytes ?? PROBE_BODY_BYTES;
     this.farBlocks = opts.farFork?.blocks ?? PROBE_BLOCKS;
+    this.heldLimit = opts.heldBytes ?? HELD_BYTES;
     if (!Number.isSafeInteger(this.farBodyBytes) || this.farBodyBytes < 0 || !Number.isSafeInteger(this.farBlocks) || this.farBlocks < 1) {
       throw new Error('far fork limits must be whole numbers: bodyBytes from 0, blocks from 1');
     }
@@ -301,6 +452,10 @@ export class ChainState extends EventEmitter {
     }
     this.reserveAddress = founderKeys(this.params).reserveAddress;
     this.store = new Store(opts.dataDir);
+    const lockProblem = this.store.lockProblem();
+    if (lockProblem !== null) {
+      this.log(`LOCK-WEAK the data folder is locked by its file node.lock alone (${lockProblem}). While this node runs, do not remove or rename that file.`);
+    }
     this.pool = new Mempool(this.params);
     this.reader = {
       getAccount: (a) => this.store.getAccount(a),
@@ -334,14 +489,21 @@ export class ChainState extends EventEmitter {
     const disputed = this.store.getMeta('alarmHeight');
     this.alarmHeightValue = this.alarmReason === null ? null : disputed === undefined ? 0 : Number(disputed);
     this.lowest = Number(this.store.getMeta('lowestBlock') ?? '0');
-    this.reloadTip();
-    this.loadHighWater();
-    // A crash between storing a block and adopting it leaves a heavier block stored.
-    this.selectBest();
-    this.prune();
-    for (const cp of this.checkpoints.values()) {
-      const best = this.store.bestId(cp.height);
-      if (best && !equal(best, cp.blockId)) this.raiseAlarm(`best chain conflicts with the stored checkpoint at height ${cp.height}`, cp.height);
+    try {
+      this.reloadTip();
+      this.loadHighWater();
+      // A crash between storing a block and adopting it leaves a heavier block stored.
+      this.selectBest();
+      this.prune();
+      for (const cp of this.checkpoints.values()) {
+        const best = this.store.bestId(cp.height);
+        if (best && !equal(best, cp.blockId)) this.raiseAlarm(`best chain conflicts with the stored checkpoint at height ${cp.height}`, cp.height);
+      }
+    } catch (err) {
+      // The same release when the adoption of a stored heavier block or pruning fails (reader N,
+      // finding 2).
+      this.store.close();
+      throw err;
     }
   }
 
@@ -393,24 +555,78 @@ export class ChainState extends EventEmitter {
   // folder already checked under another switch setting cannot be trusted, so
   // a changed setting is refused once the stored chain reaches the lowest
   // height whose rules changed.
+  // The merged mining switch changes the version and difficulty rules and what a block's bytes
+  // hold. It is remembered and refused in exactly the same way. Both settings are checked before
+  // either marker is written.
   private checkSwitchMarker(): void {
-    const raw = this.store.getMeta(SWITCH_MARKER);
+    const writes = [
+      this.switchMarkerWrite(SWITCH_MARKER, 'backupSwitchHeight', this.params.backupSwitchHeight),
+      this.switchMarkerWrite(AUX_SWITCH_MARKER, 'auxSwitchHeight', this.params.auxSwitchHeight),
+    ];
+    this.checkVersionsFromSwitch();
+    for (const w of writes) w?.();
+  }
+
+  // A node of launch day knows no switch. Run on this folder in between, it writes version 1
+  // blocks at auxSwitchHeight and above, and the marker cannot show that. Every block this node
+  // takes from that height on has the version of a block mined alone or of a merge mined block,
+  // so the whole stored best chain from that height to the tip is read, not one header: the old
+  // node may also have extended a chain that was already past the switch. SQLite compares the
+  // first four header bytes itself, so no header is parsed here.
+  // Every stored row is read, best or not: a side row of the old version can become best later,
+  // and switchTo applies a stored block without checking its version again (reader N, finding 7).
+  private checkVersionsFromSwitch(): void {
+    const S = this.params.auxSwitchHeight;
+    if (S === null) return;
+    const v = (n: number) => new Writer().u32(n).finish();
+    const row = this.store.db
+      .prepare('SELECT height AS h FROM blocks WHERE height >= ? AND substr(header, 1, 4) NOT IN (?, ?) ORDER BY height LIMIT 1')
+      .get(S, v(soloVersion(this.params)), v(auxVersion(this.params))) as { h: number } | undefined;
+    if (row === undefined) return;
+    throw new Error(
+      `This data folder holds a block of the old version at height ${Number(row.h)}, at or above auxSwitchHeight ${S}. ` +
+        `A node that knows no merged mining switch ran on it. ${FRESH_FOLDER}`,
+    );
+  }
+
+  // Throws when the setting changed for heights this folder already holds. Otherwise gives the
+  // write that remembers the setting, or null when nothing needs writing.
+  private switchMarkerWrite(key: string, name: string, now: number | null): (() => void) | null {
+    const raw = this.store.getMeta(key);
     const before = raw === undefined || raw === 'none' ? null : Number(raw);
-    const now = this.params.backupSwitchHeight;
     if (before === now) {
-      if (raw === undefined) this.store.putMeta(SWITCH_MARKER, 'none');
-      return;
+      if (raw === undefined) return () => this.store.putMeta(key, 'none');
+      return null;
     }
     const set = [before, now].filter((v): v is number => v !== null);
     const changedFrom = Math.min(...set);
     const best = this.store.bestHeight();
     if (best >= changedFrom) {
       throw new Error(
-        `This data folder was run with backupSwitchHeight ${before ?? 'not set'}, and the settings now say ${now ?? 'not set'}. ` +
+        `This data folder was run with ${name} ${before ?? 'not set'}, and the settings now say ${now ?? 'not set'}. ` +
           `Its blocks up to height ${best} were checked under the old rules from height ${changedFrom} on. ${FRESH_FOLDER}`,
       );
     }
-    this.store.putMeta(SWITCH_MARKER, now === null ? 'none' : String(now));
+    return () => this.store.putMeta(key, now === null ? 'none' : String(now));
+  }
+
+  // W6, round 4 (docs/design/MERGED_MINING_W6.md, "As built"). True for a block at a height of
+  // auxSwitchHeight or more that would not become the tip and is not a free side child: its parent
+  // is not on the best chain, or the parent already has SIDE_CHILDREN stored children besides its
+  // best chain child. The count is read from the store now. Every stored row counts, whatever its
+  // status and whether its body was pruned, and rows are never deleted. Price plays no part.
+  // Below auxSwitchHeight it is false, so nothing changes there. Reads only.
+  private nearRoute(parent: Entry, h: BlockHeader): boolean {
+    if (!auxEraAt(this.params, h.height)) return false;
+    if (parent.work + h.difficulty > this.tipEntry.work) return false;
+    if (!this.onBest(parent)) return true;
+    const bestChild = this.store.bestId(parent.header.height + 1);
+    let side = 0;
+    for (const row of this.store.children(parent.id)) {
+      if (bestChild !== undefined && equal(row.id, bestChild)) continue;
+      if (++side >= SIDE_CHILDREN) return true;
+    }
+    return false;
   }
 
   // The block id a fixed or a signed checkpoint insists on at this height, or undefined.
@@ -448,10 +664,39 @@ export class ChainState extends EventEmitter {
     return block ? { block, height: e.header.height, onBestChain: this.onBest(e) } : undefined;
   }
 
-  // Headers are never pruned, so this works for every stored block.
-  headerById(id: Bytes): { header: BlockHeader; height: number; onBestChain: boolean } | undefined {
+  // Headers are never pruned, so this works for every stored block. Nor are proofs: auxpow is
+  // the proof of a merge mined block and null for any other block.
+  // A stored proof is checked as in loadBlock, so a damaged one is never handed out here either,
+  // also for a pruned block: its header bytes, proof and sum are all the check needs.
+  headerById(id: Bytes): { header: BlockHeader; height: number; onBestChain: boolean; auxpow: Bytes | null } | undefined {
     const e = this.entry(id);
-    return e ? { header: e.header, height: e.header.height, onBestChain: this.onBest(e) } : undefined;
+    if (!e) return undefined;
+    const stored = this.store.blockAux(id);
+    const auxpow = stored?.aux ?? null;
+    // Round 5, R5: a merge mined header, or a stored sum, with no stored proof is damage.
+    if (stored && auxpow === null && (stored.auxsum !== null || e.header.version === auxVersion(this.params))) {
+      throw new StoreDamage(toHex(id), e.header.height, `the store of this node is damaged: block ${toHex(id)} is merge mined and its proof is missing`);
+    }
+    if (stored && auxpow !== null) {
+      try {
+        this.storedProofCheck(e.header, stored.header, auxpow, stored.auxsum);
+      } catch (err) {
+        throw new StoreDamage(toHex(id), e.header.height, `the store of this node is damaged: the stored proof of block ${toHex(id)} does not read back (${(err as Error).message})`);
+      }
+    }
+    return { header: e.header, height: e.header.height, onBestChain: this.onBest(e), auxpow };
+  }
+
+  // The check of a stored proof before it leaves the node. A block stored with a proof has the
+  // sha256 of its header bytes and proof bytes beside it (Store.putBlock, after the work check
+  // passed), so the bytes are compared with it. A row without the sum gets the work check a peer
+  // runs (checkWork: version, nonce rule, commitment, parent Scrypt).
+  private storedProofCheck(header: BlockHeader, headerBytes: Bytes, proof: Bytes, sum: Bytes | null): void {
+    if (sum === null) {
+      checkWork(this.params, header, proof);
+      return;
+    }
+    if (!equal(auxSum(headerBytes, proof), sum)) throw new Error('the stored header or proof does not match its stored sum');
   }
 
   // Lowest height whose full block this node still has. 0 on an archive node.
@@ -493,10 +738,30 @@ export class ChainState extends EventEmitter {
   }
 
   // A pruned block has an empty body (an unpruned body holds at least its 4 byte count).
-  private loadBlock(id: Bytes): Block | undefined {
+  // A merge mined block is rebuilt as serializeBlock writes it: header, u32 LE proof length,
+  // proof, body. Stored bytes that do not read back are damage to this node's store, never a
+  // fault of the block, so the error is a plain Error and no caller marks the block invalid.
+  // serving: true on every path that hands the block to someone else (blockAt, blockById), which
+  // then checks a stored proof. False where the node only moves its own state (applyBest,
+  // undoBest, the watch event of a block that failed to apply): those need the transactions only,
+  // and every stored proof was checked when its block was stored.
+  private loadBlock(id: Bytes, serving = true): Block | undefined {
     const b = this.store.blockBytes(id);
     if (!b || b.body.length === 0) return undefined;
-    return parseBlock(concat(b.header, b.body));
+    const bytes = b.aux === null ? concat(b.header, b.body) : new Writer().bytes(b.header).u32(b.aux.length).bytes(b.aux).bytes(b.body).finish();
+    try {
+      // Round 5, R5: a merge mined header, or a stored sum, with no stored proof is damage.
+      if (serving && b.aux === null && (b.auxsum !== null || parseHeader(b.header).version === auxVersion(this.params))) throw new Error('the block is merge mined and its proof is missing');
+      const block = parseBlock(bytes);
+      // A block with a proof gets the check a peer would make: the proof commits to the block id
+      // and the parent's work meets the header's difficulty. So a proof damaged in any byte is
+      // never served. A block without a proof has no work check here, as on launch day.
+      if (serving && block.auxpow !== undefined) this.storedProofCheck(block.header, b.header, b.aux!, b.auxsum);
+      return block;
+    } catch (err) {
+      const height = this.store.blockRow(id)?.height ?? -1;
+      throw new StoreDamage(toHex(id), height, `the store of this node is damaged: block ${toHex(id)} does not read back (${(err as Error).message})`);
+    }
   }
 
   // Deletes the transactions of blocks older than the kept range, PRUNE_STEP
@@ -547,12 +812,46 @@ export class ChainState extends EventEmitter {
 
   private reloadTip(): void {
     const tip = this.entry(this.store.bestId(this.store.bestHeight())!)!;
-    if (this.tipEntry && !equal(this.tipEntry.id, tip.id)) this.templates.clear();
+    if (this.tipEntry && !equal(this.tipEntry.id, tip.id)) {
+      this.templates.clear();
+      this.templateRoots.clear();
+      this.templateTxs.clear();
+      this.templateBytesHeld = 0;
+      this.lastList = null;
+      this.lastPick = -Infinity;
+      this.lastPickRevision = -1;
+    }
     // A failed switch can leave the tip where it was after the best chain moved and moved back.
     this.forkMemo.clear();
     this.pinEpoch++;
     this.tipEpoch++;
+    // W6, round 5: when the tip's work falls here (only a checkpoint does that: a switch to a
+    // lighter named branch, or a step back below a named block that is not stored), every probe in
+    // P that heldUnderTip names ends: its next block is at auxSwitchHeight or above and its anchor
+    // is stored, valid and not far. A retired probe is not in P and waits for its next settle.
+    // Their blocks are judged fresh when they come again, and one that would become the tip is
+    // stored. A tip that keeps or gains work ends nothing here.
+    const fell = this.tipEntry !== undefined && tip.work < this.tipEntry.work;
     this.tipEntry = tip;
+    if (fell) for (const p of [...this.probes]) if (this.heldUnderTip(p)) this.endProbe(p);
+  }
+
+  // Round 5: a probe that the end condition of weigh keeps waiting under the tip. Its next block is
+  // at a height of auxSwitchHeight or more, and its anchor is stored, not invalid and not far. With
+  // auxSwitchHeight unset no probe is one. Reads only.
+  private heldUnderTip(p: Probe): boolean {
+    if (!auxEraAt(this.params, p.firstHeight + p.count)) return false;
+    const a = this.entry(p.anchorId);
+    return a !== undefined && a.status !== STATUS_INVALID && !this.farFork(a);
+  }
+
+  // True when the node's own slot holds no live fork or one whose anchor is far. POST
+  // /mining/submit picks the text of a weighed answer with it. Reads only.
+  ownForkIsFar(): boolean {
+    const p = this.localSlot.probe as Probe | null;
+    if (p === null || p.dead) return true;
+    const a = this.entry(p.anchorId);
+    return a === undefined || this.farFork(a);
   }
 
   // Tries the heaviest stored valid blocks that beat the tip, under the usual
@@ -603,14 +902,32 @@ export class ChainState extends EventEmitter {
       // connected like a new one. Without this a far fork stopped for good at a
       // block the node had heard early (review of 2026-12-20, finding 1).
       if (!this.entry(block.header.prevId) && !this.forkPlace(slot, block.header)) return { status: 'orphan' };
+      // Round 8 (N19): from auxSwitchHeight on the proof is not part of the id, so a new copy may carry
+      // any proof. The held copy passed its header and proof checks when it was kept, so it is the one
+      // connected, and the new bytes are not used. The caller gets the result of connecting the held
+      // copy. Below auxSwitchHeight a block has no proof and the id and the transaction root fix every
+      // byte that matters, so the new copy is used as on launch day.
+      const kept = this.orphans.get(key)!;
+      if (auxEraAt(this.params, block.header.height)) block = kept;
       this.dropOrphan(key);
     }
     // A block this slot has weighed already is not weighed again, and the fork
     // it belongs to is kept (review of 2026-12-20, finding 3).
+    // Round 7 (G1): from auxSwitchHeight on, whether a fork is far depends on the tip, not on the
+    // count alone. A fork judged far before the tip changed can be near now, and near and heavier
+    // than the tip. So when the tip has changed since the fork was last judged, a block of it sent
+    // again has the fork judged again against the tip as it is now (judge). That costs no check of
+    // the block: it was checked when it was weighed. It happens at most once per change of the tip.
     const probe = slot.probe as Probe | null;
     if (probe && !probe.dead) {
       const i = block.header.height - probe.firstHeight;
-      if (i >= 0 && i < probe.count && equal(probe.ids.subarray(i * 32, i * 32 + 32), id)) return { status: 'weighed', height: block.header.height };
+      if (i >= 0 && i < probe.count && equal(probe.ids.subarray(i * 32, i * 32 + 32), id)) {
+        // Below auxSwitchHeight the answer stays as on launch day: weighed, with no new judgement.
+        if (probe.judged === this.tipEpoch || !auxEraAt(this.params, this.tipEntry.header.height)) return { status: 'weighed', height: block.header.height };
+        const result = this.judge(probe, block.header.height, id, false);
+        this.prune();
+        return result;
+      }
     }
 
     let result = this.connect(block, id, slot);
@@ -659,7 +976,8 @@ export class ChainState extends EventEmitter {
 
   // True when acceptBlock would check a block with this header in full for a
   // far fork that is weighed and not stored: the block starts such a fork, or
-  // it goes on with the fork in this slot. False for a block the node holds,
+  // it goes on with the fork in this slot. From auxSwitchHeight on the same
+  // holds for a near fork (W6), which is weighed the same way (round 6, B4). False for a block the node holds,
   // for a block this slot has weighed already, and for a block that would be
   // stored or kept to wait for its parent. It reads and changes nothing. The
   // peer to peer layer asks before it spends processor time on far forks.
@@ -698,14 +1016,29 @@ export class ChainState extends EventEmitter {
       // A fork that stopped being a far one is stored like any other block
       // (see weigh). It is measured from where it leaves the best chain now.
       const anchor = this.entry(lead > 0 ? place.probe.ids.slice(lead * 32 - 32, lead * 32) : place.probe.anchorId);
-      return !anchor || anchor.status === STATUS_INVALID || this.farFork(anchor);
+      if (!anchor || anchor.status === STATUS_INVALID || this.farFork(anchor)) return true;
+      // Round 6 (B4): from auxSwitchHeight on, a block of a fork that is not far is weighed and
+      // not stored while its branch has no more work than the tip (weigh). Such a block is far
+      // fork work too. One that brings its branch above the tip is stored and never waits.
+      return auxEraAt(this.params, header.height) && this.placeWork(place) + header.difficulty <= this.tipEntry.work;
     }
-    if (parent.status === STATUS_INVALID || !this.farFork(parent)) return false;
+    if (parent.status === STATUS_INVALID) return false;
+    // Round 6 (B4): a block the W6 near route weighs (nearRoute) is far fork work as well.
+    if (!this.farFork(parent) && !this.nearRoute(parent, header)) return false;
     for (const a of this.admissions) {
       const i = header.height - a.firstHeight;
       if (i >= 0 && i < a.count && equal(a.ids.subarray(i * 32, i * 32 + 32), id)) return false;
     }
     return true;
+  }
+
+  // The chain work up to the parent of a block at this place: the fork's work
+  // less the blocks above the parent. Reads only.
+  private placeWork(place: { probe: Probe; back: number }): bigint {
+    let work = place.probe.work;
+    const recent = place.probe.recent;
+    for (let i = recent.length - place.back; i < recent.length; i++) work -= recent[i].difficulty;
+    return work;
   }
 
   // Frees what the node holds for the far fork in this slot. The peer to peer
@@ -784,7 +1117,7 @@ export class ChainState extends EventEmitter {
     this.probeBlocks -= lead;
     probe.gain = probe.work - anchor.work;
     if (probe.blocks) {
-      for (const b of probe.blocks.splice(0, lead)) probe.bytes -= HEADER_BYTES + serializeBody(b.txs).length;
+      for (const b of probe.blocks.splice(0, lead)) probe.bytes -= blockSize(b);
     }
     // The checkpoints that name its blocks are looked up again.
     probe.pinEpoch = -1;
@@ -829,7 +1162,7 @@ export class ChainState extends EventEmitter {
     this.probeBlocks -= back;
     probe.tipId = probe.ids.slice(probe.count * 32 - 32, probe.count * 32);
     if (probe.blocks) {
-      for (const b of probe.blocks.splice(probe.count)) probe.bytes -= HEADER_BYTES + serializeBody(b.txs).length;
+      for (const b of probe.blocks.splice(probe.count)) probe.bytes -= blockSize(b);
     }
     // A checkpoint may have named one of the blocks that left.
     probe.pinEpoch = -1;
@@ -848,10 +1181,10 @@ export class ChainState extends EventEmitter {
         // node no longer holds the headers to check this block exactly. The
         // fork is weighed from its start when the sender shows it again.
         this.endProbe(place.probe);
-        return this.keepOrphan(block, id);
+        return this.keepOrphan(block, id, slot);
       }
     }
-    if (!parent && !place) return this.keepOrphan(block, id);
+    if (!parent && !place) return this.keepOrphan(block, id, slot);
     if (parent && parent.status === STATUS_INVALID) return rejected('bad-parent', 'parent block is invalid');
 
     const pin = this.pinnedAt(h.height);
@@ -862,7 +1195,7 @@ export class ChainState extends EventEmitter {
     const now = this.clock();
     try {
       const ctx = { prevHeaders: forkHeaders ?? this.contextHeaders(parent!), now };
-      validateHeader(this.params, h, ctx);
+      validateHeader(this.params, h, ctx, block.auxpow);
       validateBlockBody(this.params, block);
     } catch (err) {
       // The watch judges blocks on the node's tip only.
@@ -890,7 +1223,16 @@ export class ChainState extends EventEmitter {
     }
     // Node review M3: a far fork costs its sender one cheap block per stored
     // block, so nothing of it goes to disk until it has shown its work.
-    if (this.farFork(parent!) && !this.admitted(h.height, id)) {
+    // W6: from auxSwitchHeight on, a block that would not become the tip and is not a free side
+    // child is weighed in the same way (nearRoute). admitted is asked once, and only for a block
+    // that one of the two routes would weigh, so below auxSwitchHeight it is asked as on launch day.
+    const far = this.farFork(parent!);
+    const near = !far && this.nearRoute(parent!, h);
+    const admitted = (far || near) && this.admitted(h.height, id);
+    // W6: a near block is weighed in the sender's slot like a far one. Nothing is refused: weigh
+    // stores it with its branch once that branch has more work than the tip. Round 6 (B4): its
+    // start is counted like a far fork's, so the peer to peer layer bills it by the same rules.
+    if ((far || near) && !admitted) {
       const old = slot.probe as Probe | null;
       // A fork of a few blocks that begins again on the same block is a race
       // at its start, not a new fork (review of 2026-12-20, finding 2).
@@ -898,6 +1240,7 @@ export class ChainState extends EventEmitter {
       // The first such race is free. The next one before the fork has grown past its highest block is not.
       const counts = !again || old!.stepped;
       const probe = this.newProbe(slot, parent!);
+      if (near) probe.near = true;
       if (again) {
         probe.peak = old!.peak;
         probe.stepped = true;
@@ -907,7 +1250,7 @@ export class ChainState extends EventEmitter {
     }
 
     const e: Entry = { id, header: h, work: parent!.work + h.difficulty, status: STATUS_VALID };
-    this.store.putBlock(id, h.height, h.prevId, e.work, serializeHeader(h), serializeBody(block.txs));
+    this.store.putBlock(id, h.height, h.prevId, e.work, serializeHeader(h), serializeBody(block.txs), block.auxpow ?? null);
     this.cache(e);
 
     if (e.work <= this.tipEntry.work) return { status: 'accepted', height: h.height, newTip: false, reorgDepth: 0 };
@@ -932,14 +1275,76 @@ export class ChainState extends EventEmitter {
     return Math.max(this.tipEntry.header.height, this.highWaterValue);
   }
 
-  // True when a block on this parent belongs to a fork that leaves the best
-  // chain more than maxReorgDepth below the top. Such a fork can only win
-  // with twice the work of what it would replace.
+  // True when a block on this parent belongs to a far fork (isFar). Such a
+  // fork can only win with twice the work of what it would replace.
   private farFork(parent: Entry): boolean {
     const fork = this.forkOf(parent);
     // A block on the tip itself replaces nothing.
     if (equal(fork.id, this.tipEntry.id)) return false;
-    return this.top() - fork.header.height > this.params.maxReorgDepth;
+    return this.isFar(fork, this.tipEntry, this.top());
+  }
+
+  // Spec section 6 rule 1, the one test for "far" (round 6, docs/design/MERGED_MINING_WP4_ROUND6.md).
+  // fork: the last block on the best chain that the fork keeps. tip: the best chain's tip, the last
+  // block the fork would replace. top: the height the count starts from (top()). The count rule of
+  // launch day: the fork leaves the best chain more than maxReorgDepth below the top. While the tip
+  // is at a height of auxSwitchHeight or more, a work rule must hold as well (FAR_WORK_NUM): the
+  // replaced work (tip work minus fork work) is more than 35/4 times farRef(tip), called M2. So
+  // blocks made faster than the network carries them, after a stall or in a fast climb, do not count
+  // as settled. While the tip is below auxSwitchHeight the count rule alone decides, as on launch day.
+  // farFork, the weighing (weigh), switchTo and settledAt all ask this. Reads only.
+  private isFar(fork: Entry, tip: Entry, top: number): boolean {
+    if (top - fork.header.height <= this.params.maxReorgDepth) return false;
+    if (!auxEraAt(this.params, tip.header.height)) return true;
+    return (tip.work - fork.work) * FAR_WORK_DEN > FAR_WORK_NUM * this.farRef(tip);
+  }
+
+  // The reference of isFar (see FAR_WORK_NUM): the highest difficulty among the tip and the
+  // CONTEXT_HEADERS - 1 headers below it (fewer near the genesis block), each below the tip only
+  // while at most 35/4 of its own difficulty lies on it. These are the headers nextDifficulty reads
+  // for the next block, and the node holds them (pruning keeps every header). The answer for the
+  // best chain's tip is kept until the tip changes, so it costs 91 header lookups a tip. Reads only.
+  private farRef(tip: Entry): bigint {
+    const memo = this.windowMemo;
+    if (memo && memo.epoch === this.tipEpoch && equal(memo.id, tip.id)) return memo.m;
+    let m = 0n;
+    let cur: Entry | undefined = tip;
+    for (let n = 0; cur && n < CONTEXT_HEADERS; n++) {
+      const counts = n === 0 || (tip.work - cur.work) * FAR_WORK_DEN <= FAR_WORK_NUM * cur.header.difficulty;
+      if (counts && cur.header.difficulty > m) m = cur.header.difficulty;
+      if (cur.header.height === 0) break;
+      cur = this.entry(cur.header.prevId);
+    }
+    if (equal(tip.id, this.tipEntry.id)) this.windowMemo = { epoch: this.tipEpoch, id: tip.id, m };
+    return m;
+  }
+
+  // True when the block at this height is on the best chain and settled: a fixed or signed
+  // checkpoint on the best chain is at or above it, or a fork from its parent would be far (isFar)
+  // as the chain stands now. Below auxSwitchHeight that is the count rule: settled from
+  // maxReorgDepth + 1 confirmations on (fewer while the high water mark is above the tip). It can
+  // turn false again for the same block: see docs/design/MERGED_MINING_WP4_ROUND6.md. Reads only.
+  settledAt(height: number): boolean {
+    return this.settledBy(height) !== null;
+  }
+
+  // Round 7: why the block at this height is settled. 'checkpoint' when a fixed or signed checkpoint
+  // at or above it is on the best chain (the genesis block counts as one), 'work' when only the far
+  // fork rule says so, null when it is not settled or not on the best chain. A block settled by work
+  // that was made after the hash power fell can be undone for little work once about 90 blocks lie
+  // on it (MERGED_MINING_WP4_ROUND6.md, Round 7), so a service that moves large amounts waits for
+  // 'checkpoint'. Reads only.
+  settledBy(height: number): 'checkpoint' | 'work' | null {
+    const tip = this.tipEntry;
+    if (!Number.isSafeInteger(height) || height < 0 || height > tip.header.height) return null;
+    if (height === 0) return 'checkpoint';
+    for (const [h, id] of this.pins()) {
+      if (h < height || h > tip.header.height) continue;
+      const best = this.store.bestId(h);
+      if (best !== undefined && equal(best, id)) return 'checkpoint';
+    }
+    const fork = this.entry(this.store.bestId(height - 1)!)!;
+    return this.isFar(fork, tip, this.top()) ? 'work' : null;
   }
 
   // True for a block of a fork that has shown its work. Such a block is stored.
@@ -976,6 +1381,7 @@ export class ChainState extends EventEmitter {
       stepped: false,
       seen: this.tipEpoch,
       first: null,
+      judged: this.tipEpoch,
     };
     slot.probe = probe;
     this.probes.add(probe);
@@ -1070,20 +1476,39 @@ export class ChainState extends EventEmitter {
       );
     }
     if (probe.blocks) {
-      probe.bytes += HEADER_BYTES + serializeBody(block.txs).length;
+      probe.bytes += blockSize(block);
       if (probe.bytes > this.farBodyBytes || probe.blocks.length >= PROBE_BODY_BLOCKS) probe.blocks = null;
       else probe.blocks.push(block);
     }
+    return this.judge(probe, h.height, id, true);
+  }
 
+  // Judges a weighed fork against the tip as it is now: it waits, it is stored, or its blocks are
+  // asked for again (refetchFrom). weigh calls it for each new block. acceptBlock calls it again
+  // (fresh false) for a block of the fork sent again after the tip changed (round 7, G1). The
+  // refusal event of a far fork that is ahead of the tip is given for a new block only.
+  private judge(probe: Probe, height: number, id: Bytes, fresh: boolean): AcceptResult {
+    const anchor = this.entry(probe.anchorId);
+    if (!anchor || anchor.status === STATUS_INVALID) {
+      this.endProbe(probe);
+      return rejected('bad-parent', 'the fork builds on a block this node found invalid');
+    }
+    probe.judged = this.tipEpoch;
+    const h = { height };
+    // The height of the fork's last weighed block. For a new block that is the block itself.
+    const last = probe.firstHeight + probe.count - 1;
     const fork = this.forkOf(anchor);
     // The best chain can move while a fork is weighed. A fork that is no longer
     // a far one is stored like any other block.
     const far = this.farFork(anchor);
     const replaced = this.tipEntry.work - fork.work;
     if (far && probe.work - fork.work < 2n * replaced) {
-      if (probe.work > this.tipEntry.work) this.refuseWeighed(probe, anchor, fork, h.height, id);
+      if (fresh && probe.work > this.tipEntry.work) this.refuseWeighed(probe, anchor, fork, h.height, id);
       return { status: 'weighed', height: h.height };
     }
+    // W6, round 5: from auxSwitchHeight on, a fork whose anchor is not far is stored only once its
+    // work is above the tip's, whichever route made it. Below it, as on launch day.
+    if (!far && auxEraAt(this.params, last) && probe.work <= this.tipEntry.work) return { status: 'weighed', height: h.height };
 
     this.endProbe(probe);
     const ids = probe.ids.slice(0, probe.count * 32);
@@ -1099,14 +1524,14 @@ export class ChainState extends EventEmitter {
       probe.blocks!.forEach((b, i) => {
         work += b.header.difficulty;
         const e: Entry = { id: ids.slice(i * 32, i * 32 + 32), header: b.header, work, status: STATUS_VALID };
-        this.store.putBlock(e.id, b.header.height, b.header.prevId, e.work, serializeHeader(b.header), serializeBody(b.txs));
+        this.store.putBlock(e.id, b.header.height, b.header.prevId, e.work, serializeHeader(b.header), serializeBody(b.txs), b.auxpow ?? null);
         entries.push(e);
       });
     });
     for (const e of entries) this.cache(e);
-    const last = entries[entries.length - 1];
-    if (last.work <= this.tipEntry.work) return { status: 'accepted', height: h.height, newTip: false, reorgDepth: 0 };
-    return this.switchTo(last, h.height);
+    const end = entries[entries.length - 1];
+    if (end.work <= this.tipEntry.work) return { status: 'accepted', height: h.height, newTip: false, reorgDepth: 0 };
+    return this.switchTo(end, h.height);
   }
 
   // A weighed fork that is ahead of the tip without the work to replace it gets
@@ -1144,7 +1569,7 @@ export class ChainState extends EventEmitter {
     return lowest;
   }
 
-  private keepOrphan(block: Block, id: Bytes): AcceptResult {
+  private keepOrphan(block: Block, id: Bytes, slot: ForkSlot): AcceptResult {
     const h = block.header;
     const key = toHex(id);
     if (this.passedOrphans.has(key)) return { status: 'orphan' };
@@ -1152,13 +1577,10 @@ export class ChainState extends EventEmitter {
       // Node review M3: an orphan has to carry its own proof of work. No valid
       // block claims less than the lowest difficulty or misses its own target.
       // The header checks that need no parent come first, as in validateHeader.
-      if (h.version !== 1) return rejected('bad-version', `header version must be 1, got ${h.version}`);
-      if (h.timestamp >= 2 ** 32) return rejected('time-over-u32', `timestamp ${h.timestamp} is not below 2^32`);
-      if (h.nonce >= 2n ** 32n) return rejected('nonce-over-u32', `nonce ${h.nonce} is not below 2^32`);
-      if (h.difficulty < this.params.minDifficulty) {
-        return rejected('bad-difficulty', `difficulty ${h.difficulty} is below the lowest difficulty ${this.params.minDifficulty}`);
-      }
-      if (!powMeetsTarget(powHash(this.params, h), h.difficulty)) return rejected('bad-pow', 'proof of work does not meet the target');
+      headerFloorCheck(this.params, h);
+      // The one work check, with the block's own proof. A merge mined header passes only with a
+      // proof that commits to its id, so a borrowed parent header buys no place here.
+      checkWork(this.params, h, block.auxpow);
       validateBlockBody(this.params, block);
     } catch (err) {
       return asRejection(err);
@@ -1170,8 +1592,11 @@ export class ChainState extends EventEmitter {
       return { status: 'orphan' };
     }
     const parentKey = toHex(block.header.prevId);
+    const from = this.orphanFrom.get(key) ?? new Set<ForkSlot>();
+    if (from.size < ORPHAN_SENDERS) from.add(slot);
+    this.orphanFrom.set(key, from);
     this.orphans.set(key, block);
-    const size = HEADER_BYTES + serializeBody(block.txs).length;
+    const size = blockSize(block);
     this.orphanSizes.set(key, size);
     this.orphanBytes += size;
     let siblings = this.orphansByParent.get(parentKey);
@@ -1185,6 +1610,7 @@ export class ChainState extends EventEmitter {
     const b = this.orphans.get(key);
     if (!b) return;
     this.orphans.delete(key);
+    this.orphanFrom.delete(key);
     this.orphanBytes -= this.orphanSizes.get(key)!;
     this.orphanSizes.delete(key);
     const parentKey = toHex(b.header.prevId);
@@ -1204,6 +1630,10 @@ export class ChainState extends EventEmitter {
       if (!children) continue;
       for (const key of [...children]) {
         const block = this.orphans.get(key)!;
+        // Round 5, R1: from auxSwitchHeight on, a block that waits for a weighed block (one that is
+        // not stored) joins this slot's fork only when this slot sent it. Otherwise it stays here,
+        // and its own sender, or any slot that sends it again, connects it.
+        if (auxEraAt(this.params, block.header.height) && !this.entry(block.header.prevId) && !this.orphanFrom.get(key)?.has(slot)) continue;
         this.dropOrphan(key);
         // An earlier block of this call can have moved the best chain. So the
         // slot's fork is settled again before each waiting block, as acceptBlock
@@ -1250,9 +1680,10 @@ export class ChainState extends EventEmitter {
     if (depth > 0 && this.alarmHeightValue !== null && fork.header.height < this.alarmHeightValue) {
       return this.refuse(depth, 'alarm', ref, reportHeight);
     }
-    // Spec section 6 rule 1: deeper than maxReorgDepth needs twice the replaced work.
+    // Spec section 6 rule 1: a far fork (isFar) needs twice the replaced work.
     const replaced = oldTip.work - fork.work;
-    if (settledDepth > this.params.maxReorgDepth && target.work - fork.work < 2n * replaced) {
+    const far = this.isFar(fork, oldTip, top);
+    if (far && target.work - fork.work < 2n * replaced) {
       const pinned = branch.find((e) => {
         const pin = this.pinnedAt(e.header.height);
         return pin !== undefined && equal(pin, e.id);
@@ -1273,11 +1704,33 @@ export class ChainState extends EventEmitter {
       return this.refuse(depth, 'pruned', ref, reportHeight);
     }
 
-    // A deep switch that paid twice the work resets the mark to the new tip,
-    // so the node is not strict afterwards. Otherwise the mark only rises.
+    // A far switch that paid twice the work resets the mark to the new tip,
+    // so the node is not strict afterwards. Otherwise the mark only rises, and
+    // it stays within maxReorgDepth of the new tip, as loadHighWater keeps it on
+    // a restart. Below auxSwitchHeight a switch that is not far starts at most
+    // maxReorgDepth below the top, so that bound never takes effect there.
     const newTipHeight = target.header.height;
-    const nextHighWater = settledDepth > this.params.maxReorgDepth ? newTipHeight : Math.max(this.highWaterValue, newTipHeight);
+    const nextHighWater = far ? newTipHeight : Math.min(Math.max(this.highWaterValue, newTipHeight), newTipHeight + this.params.maxReorgDepth);
+    const bad = this.judgeAhead(fork, branch, oldTip);
+    if (bad) {
+      // The same end as a failed switch below, only nothing was written that has to be undone.
+      this.reloadTip();
+      this.markInvalid(bad.failed);
+      this.endProbesOnInvalid();
+      this.takeWatchNow(bad.failed.id);
+      if (this.watch) {
+        this.log(
+          `watch-skipped block ${toHex(bad.failed.id)} at height ${bad.failed.header.height} on a side branch was refused (${bad.err.code}). ` +
+            'The checker is not asked about it. It was given this branch when a block on it failed first.',
+        );
+      }
+      return asRejection(bad.err);
+    }
     const disconnected: Block[] = [];
+    // The results of the blocks applied so far, for a switch that fails further up. No more than
+    // the node may hold, and none for the last block, which nothing can follow here.
+    const applied: Held[] = [];
+    let appliedBytes = 0;
     let failed: Entry | undefined;
     this.watchEvents = this.watch ? [] : null;
     try {
@@ -1285,7 +1738,12 @@ export class ChainState extends EventEmitter {
         for (let h = oldTip.header.height; h > fork.header.height; h--) disconnected.push(this.undoBest(h));
         for (const e of branch) {
           failed = e;
-          this.applyBest(this.loadBlock(e.id)!, e);
+          const block = this.loadBlock(e.id, false)!;
+          const delta = this.applyBest(block, e);
+          if (e === target || appliedBytes > this.heldLimit) continue;
+          const held = this.heldOf(e, block, delta);
+          applied.push(held);
+          appliedBytes += held.bytes;
         }
         failed = undefined;
         if (nextHighWater !== this.highWaterValue) this.store.putMeta('highWater', String(nextHighWater));
@@ -1295,10 +1753,12 @@ export class ChainState extends EventEmitter {
       this.watchEvents = null;
       this.reloadTip();
       if (failed && err instanceof ConsensusError) {
+        this.heldPrefix(branch);
+        for (const held of applied) if (!this.hold(held)) break;
         this.markInvalid(failed);
         this.endProbesOnInvalid();
         if (events) {
-          events.push({ kind: 'refuse', block: this.loadBlock(failed.id)!, now: this.takeWatchNow(failed.id), code: err.code });
+          events.push({ kind: 'refuse', block: this.loadBlock(failed.id, false)!, now: this.takeWatchNow(failed.id), code: err.code });
           this.tellWatch(events, true);
         }
       }
@@ -1325,6 +1785,126 @@ export class ChainState extends EventEmitter {
     for (const e of branch) this.emit('block', { height: e.header.height, id: e.id });
     if (watchEvents) this.tellWatch(watchEvents, false);
     return { status: 'accepted', height: reportHeight, newTip: true, reorgDepth: depth };
+  }
+
+  // Checks the blocks of a branch in memory before switchTo writes anything (fault NN2, 2026-12-23).
+  // A switch that failed at one block keeps the results of the blocks below it (hold). When a branch
+  // starts with such blocks, only the others are checked here, on the ledger as it would be after the
+  // held ones. A bad one is found for the cost of that block, and the best chain does not move.
+  // Before this every bad block on a good branch had the whole branch applied and rolled back again.
+  // It also runs when the branch has fewer blocks than it would replace, so a heavy bad block is
+  // found before many light ones are undone. Any other branch takes the way of launch day.
+  // It only ever finds a branch bad. A branch it finds good is applied by the transaction of
+  // switchTo in full, with every check against the stored ledger, so no result kept in memory is
+  // ever written to disk. Null: nothing bad found, or nothing looked at.
+  // With a watch and no held block the transaction runs at once, since the watch needs its events.
+  private judgeAhead(fork: Entry, branch: Entry[], oldTip: Entry): { failed: Entry; err: ConsensusError } | null {
+    const known = this.heldPrefix(branch);
+    if (known === branch.length) return null;
+    if (known === 0 && (this.watch || oldTip.header.height - fork.header.height <= branch.length)) return null;
+
+    // The ledger at the fork: the stored one with the undo records of the best chain's blocks above
+    // the fork laid over it. The lowest block that touched an address has the value to go back to.
+    const accounts = new Map<string, Account | undefined>();
+    const burns = new Map<string, boolean>();
+    // A key itself, the held block that stored it, or undefined for no key.
+    const keys = new Map<string, Bytes | Entry | undefined>();
+    for (let h = oldTip.header.height; h > fork.header.height; h--) {
+      const undo = this.store.getUndo(this.store.bestId(h)!);
+      // The transaction meets the same gap and stops with the message for it.
+      if (!undo) return null;
+      for (const a of undo.accounts) accounts.set(a.addr, a.balance === null ? undefined : { balance: BigInt(a.balance), nonce: a.nonce });
+      for (const b of undo.burns) burns.set(b, false);
+      for (const k of undo.keys ?? []) keys.set(k, undefined);
+    }
+    for (const e of branch.slice(0, known)) {
+      const held = this.held.get(toHex(e.id))!;
+      for (const [hex, acct] of held.accounts) accounts.set(hex, acct);
+      for (const b of held.burns) burns.set(b, true);
+      for (const hex of held.keys.keys()) keys.set(hex, e);
+    }
+    // The key places of the held blocks. A block that finds no room below cannot take them away.
+    const places = new Map(branch.slice(0, known).map((e) => [e, this.held.get(toHex(e.id))!.keys]));
+    const reader: StateReader = {
+      getAccount: (a) => {
+        const hex = toHex(a);
+        return accounts.has(hex) ? accounts.get(hex) : this.store.getAccount(a);
+      },
+      hasBurn: (b) => burns.get(toHex(b)) ?? this.store.hasBurn(b),
+      getPubKey: (a) => {
+        const hex = toHex(a);
+        if (!keys.has(hex)) return this.store.getPubKey(a);
+        const k = keys.get(hex);
+        if (k === undefined || k instanceof Uint8Array) return k;
+        // All keys that block stored are read together, so it is loaded once at most.
+        const txs = this.loadBlock(k.id, false)!.txs;
+        for (const [other, at] of places.get(k)!) {
+          const tx = txs[at];
+          if (tx.type === 0) keys.set(other, tx.fromPubKey);
+        }
+        return keys.get(hex) as Bytes;
+      },
+    };
+
+    let holding = true;
+    for (const e of branch.slice(known)) {
+      const block = this.loadBlock(e.id, false)!;
+      let delta: StateDelta;
+      try {
+        delta = applyBlock(this.params, block, reader);
+      } catch (err) {
+        if (err instanceof ConsensusError) return { failed: e, err };
+        throw err;
+      }
+      for (const [hex, acct] of delta.accounts) accounts.set(hex, acct);
+      for (const b of delta.burns) burns.set(b, true);
+      for (const [hex, key] of delta.keys) keys.set(hex, key);
+      if (holding) holding = this.hold(this.heldOf(e, block, delta));
+    }
+    return null;
+  }
+
+  // How many blocks at the start of this branch have a held result. Marks them as used now.
+  private heldPrefix(branch: Entry[]): number {
+    this.heldClock++;
+    let n = 0;
+    for (; n < branch.length; n++) {
+      const held = this.held.get(toHex(branch[n].id));
+      if (!held) break;
+      held.used = this.heldClock;
+    }
+    return n;
+  }
+
+  // Keeps the result of a side block that applied without fault. The caller holds the blocks below
+  // it on the branch first, and stops at the first one that finds no room (false).
+  private hold(h: Held): boolean {
+    if (this.held.has(h.id)) return true;
+    h.used = this.heldClock;
+    this.held.set(h.id, h);
+    this.heldTotal += h.bytes;
+    while (this.heldTotal > this.heldLimit) {
+      let out: Held | undefined;
+      for (const x of this.held.values()) {
+        if (!out || x.used < out.used || (x.used === out.used && x.height > out.height)) out = x;
+      }
+      this.held.delete(out!.id);
+      this.heldTotal -= out!.bytes;
+    }
+    return this.held.has(h.id);
+  }
+
+  private heldOf(e: Entry, block: Block, delta: StateDelta): Held {
+    const keys = new Map<string, number>();
+    if (delta.keys.size > 0) {
+      for (const [at, tx] of block.txs.entries()) {
+        if (tx.type !== 0) continue;
+        const from = toHex(txSender(tx));
+        if (delta.keys.has(from) && !keys.has(from)) keys.set(from, at);
+      }
+    }
+    const bytes = HELD_BLOCK_BYTES + (delta.accounts.size + delta.burns.length + keys.size) * HELD_ENTRY_BYTES;
+    return { id: toHex(e.id), height: e.header.height, accounts: delta.accounts, burns: delta.burns, keys, bytes, used: 0 };
   }
 
   private refuse(depth: number, reason: string, forkTip: { height: number; id: Bytes }, reportHeight: number, settledDepth?: number): AcceptResult {
@@ -1382,7 +1962,7 @@ export class ChainState extends EventEmitter {
     }
   }
 
-  private applyBest(block: Block, e: Entry): void {
+  private applyBest(block: Block, e: Entry): StateDelta {
     const delta = applyBlock(this.params, block, this.reader);
     const undo: UndoRecord = { accounts: [], burns: delta.burns, keys: [...delta.keys.keys()], released: delta.released.toString() };
     for (const [hex, acct] of delta.accounts) {
@@ -1423,6 +2003,7 @@ export class ChainState extends EventEmitter {
         records,
       });
     }
+    return delta;
   }
 
   private takeWatchNow(id: Bytes): number | null {
@@ -1436,15 +2017,36 @@ export class ChainState extends EventEmitter {
   private tellWatch(events: WatchEvent[], rolledBack: boolean): void {
     if (!this.watch) return;
     try {
+      // Round 5: blocks of a state move were loaded without the proof check. A block whose stored
+      // sum no longer matches is not handed over, nor anything after it in the batch.
+      const cut = events.findIndex((ev) => !this.watchProofHolds(ev.block));
+      if (cut >= 0) {
+        const bad = events[cut].block;
+        this.log(`STORE-DAMAGED block ${toHex(blockId(bad.header))} at height ${bad.header.height}: its stored proof does not match its stored sum. The watch gets no events from it on.`);
+        events = events.slice(0, cut);
+        if (events.length === 0) return;
+      }
       this.watch.batch(events, rolledBack);
     } catch {
       // The watch never changes what the node does.
     }
   }
 
+  // True unless the block has a proof and a stored sum that does not match it. Never throws.
+  private watchProofHolds(block: Block): boolean {
+    try {
+      if (block.auxpow === undefined) return true;
+      const stored = this.store.blockAux(blockId(block.header));
+      if (!stored || stored.auxsum === null || stored.aux === null) return true;
+      return equal(auxSum(stored.header, block.auxpow), stored.auxsum);
+    } catch {
+      return false;
+    }
+  }
+
   private undoBest(height: number): Block {
     const id = this.store.bestId(height)!;
-    const block = this.loadBlock(id)!;
+    const block = this.loadBlock(id, false)!;
     const undo = this.store.getUndo(id);
     if (!undo) throw new Error(`undo record missing for block ${toHex(id)} at height ${height}`);
     for (const a of undo.accounts) {
@@ -1504,55 +2106,150 @@ export class ChainState extends EventEmitter {
     if (this.store.getTx(id)) return { status: 'known', txid: id };
     // A relayed transaction is judged for the next block.
     const r = this.pool.add(tx, id, this.reader, this.tipEntry.header.height + 1);
-    if (r.status === 'accepted') this.emit('tx', { txid: id });
+    if (r.status === 'accepted') {
+      // The next template ask may pick a new list (buildTemplate).
+      this.poolRevision++;
+      this.emit('tx', { txid: id });
+    }
     return r;
   }
 
+  // True for a transaction that waits or is on the best chain. It does not parse the stored
+  // transaction, so it does not throw for a damaged row and answers true.
+  hasTx(id: Bytes): boolean {
+    return this.pool.get(toHex(id)) !== undefined || this.store.getTx(id) !== undefined;
+  }
+
+  // A stored transaction row. Bytes that do not read back, or that are another transaction, are
+  // damage to this node's store (fault PP4, 2026-12-23): StoreDamage, logged once per id.
+  private storedTx(id: Bytes, height: number, raw: Bytes): Tx {
+    let why = 'its bytes are another transaction';
+    try {
+      const tx = parseTx(raw);
+      if (equal(txId(tx), id)) return tx;
+    } catch (err) {
+      why = (err as Error).message;
+    }
+    const key = toHex(id);
+    const at = Number.isSafeInteger(height) ? height : -1;
+    const message = `the store of this node is damaged: transaction ${key} at height ${at} does not read back (${why})`;
+    if (!this.damageLogged.has(key)) {
+      this.damageLogged.add(key);
+      if (this.damageLogged.size > DAMAGE_LOGGED) this.damageLogged.delete(this.damageLogged.values().next().value!);
+      this.log(`STORE-DAMAGED transfer ${key}: ${message}. Restore this node's data folder or sync it again.`);
+    }
+    throw new StoreDamage(key, at, message);
+  }
+
+  // Throws StoreDamage when the stored row does not read back.
   tx(id: Bytes): { tx: Tx; height: number | null; confirmations: number } | undefined {
     const pending = this.pool.get(toHex(id));
     if (pending) return { tx: pending, height: null, confirmations: 0 };
     const row = this.store.getTx(id);
     if (!row) return undefined;
-    return { tx: parseTx(row.raw), height: row.height, confirmations: this.tipEntry.header.height - row.height + 1 };
+    return { tx: this.storedTx(id, row.height, row.raw), height: row.height, confirmations: this.tipEntry.header.height - row.height + 1 };
   }
 
   mempool(): Tx[] {
     return this.pool.all();
   }
 
+  // Throws StoreDamage when one of the rows does not read back.
   history(address: Bytes, limit: number, beforeHeight?: number): { txid: Bytes; height: number; tx: Tx }[] {
     const before = beforeHeight ?? Number.MAX_SAFE_INTEGER;
-    return this.store.history(address, limit, before).map((r) => ({ txid: r.txid, height: r.height, tx: parseTx(r.raw) }));
+    return this.store.history(address, limit, before).map((r) => ({ txid: r.txid, height: r.height, tx: this.storedTx(r.txid, r.height, r.raw) }));
   }
 
   buildTemplate(miner: Bytes, extra: Bytes): Template {
     const tip = this.tipEntry;
     const height = tip.header.height + 1;
     const prev = this.contextHeaders(tip);
-    const txs = this.pool.select(this.templateBytes, this.params.maxReleasesPerBlock, height);
+    // Round 7 (H1, K2): the store keeps transaction lists, not callers, one per transaction root, all
+    // on the current tip (reloadTip empties it). An ask picks a new list only when the pool took a
+    // transaction since the last pick and the last pick is a second old (TEMPLATE_SLOW_S seconds once
+    // the store is half full), and the store is below its bound. A pick equal to a held list gets
+    // that list. Otherwise the ask gets the newest list. No list is dropped before the tip changes,
+    // so no template handed out on the tip is lost while it is the tip. Miner address, extra and
+    // timestamp are not part of what is stored.
+    const now = this.clock();
+    let listId = this.lastList;
+    let list = listId === null ? undefined : this.templates.get(listId);
+    const half = this.templates.size * 2 >= this.storeLists || this.templateBytesHeld * 2 >= this.storeBytes;
+    const full = this.templates.size >= this.storeLists || this.templateBytesHeld >= this.storeBytes;
+    const due = now - this.lastPick >= (half ? TEMPLATE_SLOW_S : 1);
+    if (!list || (this.poolRevision !== this.lastPickRevision && due && !full)) {
+      const picked = this.pool.select(this.templateBytes, this.params.maxReleasesPerBlock, height);
+      const txRoot = merkleRoot(picked.map((tx) => txId(tx)));
+      this.lastPick = now;
+      this.lastPickRevision = this.poolRevision;
+      const same = this.templateRoots.get(toHex(txRoot));
+      if (same !== undefined) {
+        listId = same;
+        list = this.templates.get(same)!;
+      } else {
+        listId = randomBytes(8).toString('hex');
+        list = { txs: picked, txRoot, prevId: tip.id, height };
+        this.templates.set(listId, list);
+        this.templateRoots.set(toHex(txRoot), listId);
+        for (const tx of picked) {
+          const key = toHex(txId(tx));
+          if (this.templateTxs.has(key)) continue;
+          this.templateTxs.add(key);
+          this.templateBytesHeld += serializeTx(tx, true).length;
+        }
+      }
+      this.lastList = listId;
+    }
+    const txs = list.txs;
     let fees = 0n;
     for (const tx of txs) fees += txFee(tx);
+    const timestamp = Math.max(this.clock(), medianTimePast(this.params, prev) + 1);
+    // Below auxSwitchHeight: version 1 and nextDifficulty, as on launch day. From it on: the
+    // version of a block mined alone and the guard's difficulty for this timestamp.
     const header: BlockHeader = {
-      version: 1,
+      version: auxEraAt(this.params, height) ? soloVersion(this.params) : 1,
       height,
       prevId: tip.id,
-      txRoot: merkleRoot(txs.map((tx) => txId(tx))),
-      timestamp: Math.max(this.clock(), medianTimePast(this.params, prev) + 1),
-      difficulty: nextDifficulty(this.params, prev),
+      txRoot: list.txRoot,
+      timestamp,
+      difficulty: requiredDifficulty(this.params, prev, height, timestamp),
       miner,
       extra,
       nonce: 0n,
     };
-    const templateId = randomBytes(8).toString('hex');
-    this.templates.set(templateId, txs);
-    if (this.templates.size > TEMPLATE_LIMIT) this.templates.delete(this.templates.keys().next().value!);
-    return { templateId, header, txs, reward: blockSubsidy(this.params, height) + fees };
+    // The id stays opaque for its callers: the list's id, then 4 random bytes of this ask's own.
+    const templateId = listId + randomBytes(4).toString('hex');
+    return {
+      templateId,
+      header,
+      txs,
+      reward: blockSubsidy(this.params, height) + fees,
+      difficultyUntil: difficultyStepEnd(this.params, prev, height, timestamp),
+    };
   }
 
-  submitTemplate(templateId: string, header: BlockHeader): AcceptResult {
-    const txs = this.templates.get(templateId);
-    if (!txs) return rejected('unknown-template', `template ${templateId} is unknown or expired`);
-    return this.acceptBlock({ header, txs });
+  // auxpow: the proof of a merge mined block. The header then carries auxVersion(params) and
+  // nonce 0 in place of the template's version and nonce.
+  // Round 7 (H2): the header must build on the template: its height, its parent and its
+  // transaction root (the stored list) must be the template's, and its version the one for that
+  // height (auxVersion for a merge mined block). Everything else is the miner's: nonce, timestamp,
+  // extra and the miner field. The difficulty follows the timestamp from S on (the guard), so it is
+  // not compared here: validateHeader checks it against the timestamp before any work check, and a
+  // timestamp past the template's difficultyUntil is refused there (bad-difficulty) as before. A
+  // header that differs is refused before any work check, so a template id no longer lets a caller
+  // hand the node blocks of another branch.
+  submitTemplate(templateId: string, header: BlockHeader, auxpow?: Bytes): AcceptResult {
+    const list = /^[0-9a-f]{24}$/.test(templateId) ? this.templates.get(templateId.slice(0, 16)) : undefined;
+    // Lists go only when the tip changes or the node restarts, so that is the cause of a known shape.
+    if (!list) return rejected('unknown-template', `template ${templateId} is not held: it was made on an earlier tip or before the node restarted, or this node never made it`);
+    const version = auxpow !== undefined ? auxVersion(this.params) : auxEraAt(this.params, list.height) ? soloVersion(this.params) : 1;
+    const differs: string[] = [];
+    if (header.height !== list.height) differs.push('height');
+    if (!equal(header.prevId, list.prevId)) differs.push('prevId');
+    if (!equal(header.txRoot, list.txRoot)) differs.push('txRoot');
+    if (header.version !== version) differs.push('version');
+    if (differs.length > 0) return rejected('template-mismatch', `the header differs from template ${templateId} in ${differs.join(', ')}`);
+    return this.acceptBlock(auxpow === undefined ? { header, txs: list.txs } : { header, auxpow, txs: list.txs });
   }
 
   // Node review L2: a signature is checked once per distinct message. Only the
@@ -1704,7 +2401,16 @@ export class ChainState extends EventEmitter {
     const tip = this.tipEntry;
     const n = Math.min(HASHRATE_WINDOW, tip.header.height);
     if (n < 1) return 0;
-    const window = this.contextHeaders(tip, n + 1);
+    let window = this.contextHeaders(tip, n + 1);
+    // Round 6: a silence as long as the one after which the guard starts to cut is no part of the
+    // mining power now. With at least two blocks after the last such gap, only those are read.
+    // Display only: no rule reads this.
+    const stall = (GUARD_GRACE_T + GUARD_STEP_T) * this.params.targetBlockTime;
+    for (let i = window.length - 1; i >= 1; i--) {
+      if (window[i].timestamp - window[i - 1].timestamp < stall) continue;
+      if (window.length - i >= 3) window = window.slice(i);
+      break;
+    }
     let work = 0n;
     for (let i = 1; i < window.length; i++) work += window[i].difficulty;
     const span = tip.header.timestamp - window[0].timestamp;

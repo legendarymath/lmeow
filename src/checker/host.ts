@@ -14,9 +14,9 @@ import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import type { Block, Bytes, Params } from '../core/index.ts';
-import { blockId, equal, genesisId, parseBlock, powHashOfWorkHeader, serializeBlock, toHex, workHeader } from '../core/index.ts';
+import { blockId, checkAuxSwitchHeight, equal, genesisId, parseAuxPow, parseBlock, powHashOfWorkHeader, serializeBlock, toHex, workHeader } from '../core/index.ts';
 import type { PrepareEntry } from './protocol.ts';
-import { KIND, STATUS, U64_MAX, codeName, decodeApply, decodePrepareAnswer, encodeApply, encodeFrame, encodeInit } from './protocol.ts';
+import { KIND, PROTOCOL_V2, STATUS, U64_MAX, codeName, decodeApply, decodeHelloAnswer, decodePrepareAnswer, encodeApply, encodeFrame, encodeInit } from './protocol.ts';
 import { blockDigest, initDigest } from './digest.ts';
 import { Reference } from './reference.ts';
 import { osslVerifyEntry } from './verify-openssl.ts';
@@ -111,6 +111,11 @@ class CheckerDown extends Error {
 
 class Resync extends Error {}
 
+// The down reason when the network has a switch height and the program does not speak protocol 2.
+export const OLD_PROTOCOL = 'old-protocol';
+export const OLD_PROTOCOL_MESSAGE =
+  'This node has a merged mining switch height. The checker program does not speak protocol 2, so it cannot judge blocks from that height. Update the checker program. The host stopped it and does not start it again';
+
 interface Frame {
   status: number;
   payload: Bytes;
@@ -201,6 +206,13 @@ interface Link {
 
 const hex = toHex;
 
+// The bytes of a block as the checker gets them. A proof read from the store as null is no
+// proof. For a block without a proof these are the bytes of launch day.
+function wireBytes(block: Block): Bytes {
+  const proof = block.auxpow ?? null;
+  return serializeBlock(proof ? block : { header: block.header, txs: block.txs });
+}
+
 function verdictOf(f: Frame): Verdict {
   if (f.status === STATUS.OK) {
     return { status: 'ok', blockId: hex(f.payload.subarray(0, 32)), d: hex(f.payload.subarray(32, 64)), height: Number(new DataView(f.payload.buffer, f.payload.byteOffset).getBigUint64(64, true)) };
@@ -228,6 +240,9 @@ export class CheckerHost extends EventEmitter {
     if (!Array.isArray(opts.command) || opts.command.length === 0 || opts.command.some((c) => typeof c !== 'string')) {
       throw new Error('the checker command must be a list of strings: the program and its arguments');
     }
+    // A bad switch height is a fault of the setup. The host refuses to be made, before any
+    // program starts, so the fault never becomes a verdict on a block.
+    checkAuxSwitchHeight(opts.params);
     this.opts = {
       params: opts.params,
       command: opts.command,
@@ -321,6 +336,8 @@ export class CheckerHost extends EventEmitter {
     this.stateValue = 'down';
     this.downReason = reason;
     this.emit('down', { reason, message });
+    // A program of the wrong protocol stays wrong. Starting it again would not help.
+    if (reason === OLD_PROTOCOL) return;
     if (this.opts.restartDelayMs > 0 && !this.stopped) {
       const delay = this.restartDelay;
       this.restartDelay = Math.min(this.restartDelay * 2, this.opts.maxRestartDelayMs);
@@ -350,6 +367,7 @@ export class CheckerHost extends EventEmitter {
       [KIND.APPLY]: [72, 5],
       [KIND.UNDO]: [72, 5],
       [KIND.STATUS]: [96, -1],
+      [KIND.HELLO]: [4, -1],
     };
     const [okLen, refuseLen] = want[kind];
     const len = f.status === STATUS.OK ? okLen : refuseLen;
@@ -405,6 +423,9 @@ export class CheckerHost extends EventEmitter {
   // because the node's store only holds the ledger at its tip.
   private async replay(ids: Bytes[], gen: number): Promise<void> {
     const p = this.opts.params;
+    // With a switch height the host speaks protocol 2 and asks first. Without one it sends
+    // exactly the bytes of launch day, so the program of launch day stays in use.
+    if (p.auxSwitchHeight !== null) await this.hello();
     const init = encodeInit(p);
     const f = await this.ask(KIND.INIT, init);
     if (f.status !== STATUS.OK || !equal(f.payload.subarray(0, 32), genesisId(p)) || !equal(f.payload.subarray(32, 64), initDigest(init))) {
@@ -419,7 +440,7 @@ export class CheckerHost extends EventEmitter {
       if (gen !== this.generation) return;
       const block = src.blockById(id);
       if (!block) throw new CheckerDown('pruned', `block ${hex(id)} is not in the node's store`);
-      const bytes = serializeBlock(block);
+      const bytes = wireBytes(block);
       const prep = await this.prepare(block, bytes, 'replay');
       if (!prep) return;
       const { answers, powHash, refused } = prep;
@@ -447,6 +468,16 @@ export class CheckerHost extends EventEmitter {
     }
     const st = ref.handle(KIND.STATUS, new Uint8Array(0));
     this.usedBurns = new DataView(st.payload.buffer, st.payload.byteOffset).getBigUint64(8 + 32 + 32 + 16, true);
+  }
+
+  // HELLO. A program of protocol 1 answers BAD to it, as to any kind it does not know.
+  private async hello(): Promise<void> {
+    if (!this.child) throw new CheckerDown('exited', 'no checker is running');
+    const f = await this.child.request(KIND.HELLO, new Uint8Array(0), this.opts.timeoutMs);
+    if (f.status === STATUS.BAD) throw new CheckerDown(OLD_PROTOCOL, OLD_PROTOCOL_MESSAGE);
+    const v = f.status === STATUS.OK ? decodeHelloAnswer(f.payload) : null;
+    if (v === null) throw new CheckerDown('garbled', `the checker answered HELLO with status ${f.status} and ${f.payload.length} bytes`);
+    if (v !== PROTOCOL_V2) throw new CheckerDown(OLD_PROTOCOL, `The checker program speaks protocol ${v} and this host speaks protocol ${PROTOCOL_V2}. The host stopped it and does not start it again`);
   }
 
   private halt(): void {
@@ -482,9 +513,13 @@ export class CheckerHost extends EventEmitter {
     }
     let own: Bytes | null = null;
     try {
-      own = workHeader(block.header);
+      // A merge mined block: the work is in the parent header of its proof (protocol 2).
+      // A store column without a proof may read as null. That is a block without a proof.
+      const proof = block.auxpow ?? null;
+      own = proof ? parseAuxPow(proof).parentHeader : workHeader(block.header);
     } catch {
-      // The node cannot form a work header for this header (time or nonce over 2^32, difficulty 0).
+      // The node cannot form a work header for this header (time or nonce over 2^32, difficulty 0),
+      // or the proof does not parse.
     }
     if (!own || !equal(own, wh)) {
       this.emitFinding({
@@ -538,7 +573,7 @@ export class CheckerHost extends EventEmitter {
     }
     for (let i = undone.length - 1; i >= 0; i--) {
       const u = undone[i];
-      const bytes = serializeBlock(u.block);
+      const bytes = wireBytes(u.block);
       const prep = await this.prepare(u.block, bytes, 'undo');
       if (!prep) return;
       const { answers, powHash, refused } = prep;
@@ -572,7 +607,7 @@ export class CheckerHost extends EventEmitter {
     });
     const id = blockId(block.header);
     const node: Verdict = { status: 'ok', blockId: hex(id), d: hex(d), height: block.header.height };
-    const bytes = serializeBlock(block);
+    const bytes = wireBytes(block);
     const prep = await this.prepare(block, bytes, 'live');
     if (!prep) return null;
     const { answers, powHash, refused } = prep;
@@ -621,7 +656,7 @@ export class CheckerHost extends EventEmitter {
       this.counts.skipped++;
       return;
     }
-    const bytes = serializeBlock(block);
+    const bytes = wireBytes(block);
     const node: Verdict = { status: 'refuse', code: ev.code, place: null };
     const prep = await this.prepare(block, bytes, 'live');
     if (!prep) return;
@@ -653,7 +688,7 @@ export class CheckerHost extends EventEmitter {
       node,
       checker,
       what,
-      blockBytes: serializeBlock(block),
+      blockBytes: wireBytes(block),
     });
   }
 

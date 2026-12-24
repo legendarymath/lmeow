@@ -63,6 +63,24 @@ Miners connect to port 9340. The status page is on port 9341. `node src/pool/mai
 
 Mining alone works the same way. Run your own node and your own pool, and point your machine at it.
 
+## Merged mining
+
+Since block 1380 a pool can mine LMEOW together with Litecoin or another Scrypt coin, with the same work. The proof has Dogecoin's format. The public pool mines LMEOW alone for now. The program that connects a merged mining pool to an LMEOW node is not published yet.
+
+If you run your own pool or miner software, these are the facts:
+
+| | |
+|---|---|
+| Chain id | 77 |
+| Version of a block mined alone | `0x004D0001` |
+| Version of a merge mined block | `0x004D0101` |
+| Largest proof | 22,100 bytes |
+
+- Mining LMEOW alone stays valid. Nobody has to merge mine.
+- A node refuses version 1 from block 1380 on. Take the version from the node's template. The pool and the miner in this repository do that.
+- A merge mined block goes to `POST /mining/submit` with its proof as hex in the field `auxpowHex`. Its header has nonce 0.
+- The exact checks are in [`src/core/auxpow.ts`](../src/core/auxpow.ts). They are stricter than Dogecoin's in a few places. The mark `fabe6d6d` must stand in front of the root, and the parent's coinbase must be in the form without witness data.
+
 ## The numbers a miner cares about
 
 | | |
@@ -71,7 +89,7 @@ Mining alone works the same way. Run your own node and your own pool, and point 
 | Full block reward | 9,999 LMEOW |
 | Slow start | The reward grows in even steps over the first 20,160 blocks, about 14 days |
 | Halving | Every 2,100,000 blocks, about 4 years |
-| Difficulty | Adjusts after every block |
+| Difficulty | Adjusts after every block. It also falls when no block comes for 16 minutes. |
 | Block size | Up to 4 MB |
 
 The slow start means nobody gets a pile of full rewards for being first.

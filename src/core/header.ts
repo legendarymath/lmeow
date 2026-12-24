@@ -1,5 +1,6 @@
 import type { BlockHeader, Bytes } from './types.ts';
 import { HASH_BYTES, HEADER_BYTES } from './params.ts';
+import type { Params } from './params.ts';
 import { Reader, Writer } from './bytes.ts';
 import { sha3 } from './hash.ts';
 import { ConsensusError } from './errors.ts';
@@ -50,4 +51,22 @@ export function parseHeader(b: Bytes): BlockHeader {
 
 export function blockId(h: BlockHeader): Bytes {
   return sha3(serializeHeader(h));
+}
+
+// Dogecoin's VERSION_AUXPOW: the version bit of a merge mined block.
+export const AUX_VERSION_BIT = 0x100;
+
+// The version of a block mined alone at the switch height and above: the chain id in the upper 16 bits.
+export function soloVersion(params: Params): number {
+  return ((params.auxChainId << 16) | 1) >>> 0;
+}
+
+// The version of a merge mined block.
+export function auxVersion(params: Params): number {
+  return ((params.auxChainId << 16) | AUX_VERSION_BIT | 1) >>> 0;
+}
+
+// True when the version carries the proof bit, so the block carries a proof.
+export function isAuxVersion(version: number): boolean {
+  return (version & AUX_VERSION_BIT) !== 0;
 }

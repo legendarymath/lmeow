@@ -7,6 +7,7 @@ import { startApi } from './api.ts';
 import type { NodeChain } from './api.ts';
 import { P2P } from './p2p.ts';
 import { CheckerWatch, FINDINGS_FILE, clearCheckerFlag } from './checker-watch.ts';
+import { DataDirLock } from './store.ts';
 
 const HELP = `Usage: node src/node/main.ts [options]
 
@@ -29,6 +30,8 @@ const HELP = `Usage: node src/node/main.ts [options]
                           '["/usr/local/bin/lmeow-check"]'. It changes no rule.
   --checker-timeout <s>   seconds the checker may take for one answer (default 60)
   --clear-checker         clear a stored checker disagreement in the data folder and exit
+  --aux-switch-height <n> testnet and regtest only: switch merged mining on from height n,
+                          for a rehearsal on a closed network. Use a new data folder.
   --help                  show this text
 `;
 
@@ -47,6 +50,7 @@ interface Options {
   checker?: string[];
   checkerTimeout?: number;
   clearChecker: boolean;
+  auxSwitchHeight?: number;
 }
 
 function fail(message: string): never {
@@ -151,9 +155,20 @@ function parseArgs(argv: string[]): Options {
         o.blockMaxBytes = n;
         break;
       }
+      case '--aux-switch-height': {
+        const v = value();
+        const n = Number(v);
+        if (!/^\d+$/.test(v) || !Number.isSafeInteger(n) || n < 1) fail(`--aux-switch-height must be a whole number of at least 1, got ${v}`);
+        o.auxSwitchHeight = n;
+        break;
+      }
       default:
         fail(`unknown option ${flag}. Run with --help to see the options.`);
     }
+  }
+  // The main network takes its switch height from src/core/params.ts only, never from a flag.
+  if (o.auxSwitchHeight !== undefined && o.network !== 'testnet' && o.network !== 'regtest') {
+    fail('--aux-switch-height cannot be used on main. It is for a rehearsal on testnet or regtest.');
   }
   return o;
 }
@@ -173,15 +188,27 @@ const tipText = (t: TipRef) => `${t.height}:${short(t.id)}`;
 
 async function main(): Promise<void> {
   const o = parseArgs(process.argv.slice(2));
-  const params = getParams(o.network);
+  // The one params value of this program: the chain, templates, the API, the peer code, pruning
+  // and the checker all get this object. A switch height from the flag is set here only.
+  const base = getParams(o.network);
+  const params = o.auxSwitchHeight === undefined || base.name === 'main' ? base : { ...base, auxSwitchHeight: o.auxSwitchHeight };
   if (o.network === 'main' && (params.masterPubKeyHex === null || params.reserveAddress === null)) {
     fail('The main network cannot start yet because the founder keys are not set in src/core/params.ts.');
   }
 
   const dataDir = resolve(o.data ?? `data/${o.network}`);
   mkdirSync(dataDir, { recursive: true });
+  // One node per data folder (fault H5). Taken before anything reads, writes or prunes in the
+  // folder. The operating system drops it when this process ends, also after kill -9.
+  let lock: DataDirLock;
+  try {
+    lock = DataDirLock.acquire(dataDir);
+  } catch (e) {
+    fail((e as Error).message);
+  }
   if (o.clearChecker) {
     const was = clearCheckerFlag(dataDir);
+    lock.release();
     process.stdout.write(
       was === null
         ? `There was no checker disagreement to clear in ${dataDir}.\n`
@@ -195,7 +222,13 @@ async function main(): Promise<void> {
   if (o.blockMaxBytes !== undefined && (o.blockMaxBytes < 4 || o.blockMaxBytes > params.maxBlockBodyBytes)) {
     fail(`--block-max-bytes must be from 4 to ${params.maxBlockBodyBytes}, the block size limit, got ${o.blockMaxBytes}`);
   }
+  if (o.auxSwitchHeight !== undefined) log(`merged mining switch at height ${o.auxSwitchHeight} from --aux-switch-height, network=${params.name}. A rehearsal setting: never for main.`);
+  // On every network, so operators can check that all their servers run the same switch height.
+  // Not for --clear-alarm, which prints one line and exits.
+  if (!o.clearAlarm) log(`aux-switch-height ${params.auxSwitchHeight === null ? 'none' : params.auxSwitchHeight} network=${params.name}`);
   if (o.pruneKeep !== undefined && !o.clearAlarm) log(`pruning on: keeping full blocks for the newest ${o.pruneKeep} blocks`);
+  // The store opened next takes over this lock, so the folder is never unlocked in between.
+  lock.handToNextStore();
   const chain = ChainState.open({ params, dataDir, blockMaxBytes: o.blockMaxBytes, pruneKeep: o.clearAlarm ? undefined : o.pruneKeep, log, watch });
   if (o.clearAlarm) {
     const reason = chain.alarm();
@@ -237,7 +270,7 @@ async function main(): Promise<void> {
     const port = await p2p.start();
     log(`p2p listening on ${o.p2pHost}:${port}`);
   }
-  const api = await startApi({ chain: node, net: p2p, host: o.rpcHost, port: o.rpcPort ?? params.rpcPort, checker: watch });
+  const api = await startApi({ chain: node, net: p2p, host: o.rpcHost, port: o.rpcPort ?? params.rpcPort, checker: watch, log });
   const tip = chain.tip();
   log(`api listening on http://${o.rpcHost}:${api.port} network=${params.name} data=${dataDir} height=${tip.height}`);
 

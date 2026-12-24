@@ -4,11 +4,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  auxEraAt,
   blockId,
   getParams,
   medianTimePast,
   merkleRoot,
-  nextDifficulty,
+  requiredDifficulty,
+  soloVersion,
   powHashOfWorkHeader,
   powMeetsTarget,
   tagged,
@@ -101,13 +103,16 @@ export function mine(chain: ChainState, clock: Clock, miner: Bytes, count: numbe
 export function forgeBlock(params: Params, prevHeaders: BlockHeader[], miner: Bytes, txs: Tx[], timestamp: number): Block {
   const parent = prevHeaders[prevHeaders.length - 1];
   const ts = Math.max(timestamp, medianTimePast(params, prevHeaders) + 1);
+  // Below auxSwitchHeight version 1 and nextDifficulty, as before. From it on the version of a
+  // block mined alone and the guard's difficulty for this block's own timestamp.
+  const height = parent.height + 1;
   const header: BlockHeader = {
-    version: 1,
-    height: parent.height + 1,
+    version: auxEraAt(params, height) ? soloVersion(params) : 1,
+    height,
     prevId: blockId(parent),
     txRoot: merkleRoot(txs.map((tx) => txId(tx))),
     timestamp: ts,
-    difficulty: nextDifficulty(params, prevHeaders.slice(-91)),
+    difficulty: requiredDifficulty(params, prevHeaders.slice(-91), height, ts),
     miner,
     extra: new Uint8Array(32),
     nonce: 0n,

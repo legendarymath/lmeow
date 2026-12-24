@@ -2,7 +2,14 @@
 // the reference (the node's own rules). It is the test double for the rattle
 // program, so the host can be tested on this computer.
 //
-// node src/checker/stand-in.ts [--network regtest] [--backup-switch N] [test switches]
+// node src/checker/stand-in.ts [--network regtest] [--backup-switch N] [--aux-switch N] [test switches]
+//
+// --set name=value: any other setting of the network, for the test chains that change one
+// (a number, a bigint or a text, as the setting is; null for a height that may be null).
+// --sigs none|mldsa|both: the signatures inside mode of the reference.
+// --aux-switch N: the merged mining switch height. With it the stand-in speaks protocol 2
+// (src/checker/NOTES.md). Without it the stand-in speaks protocol 1, as on launch day, and so
+// also stands in for a program that knows nothing of merged mining.
 //
 // Test switches, each makes the stand-in wrong on purpose:
 //   --refuse-height N    refuse the block at height N with bad-signature, as if its rule were wrong
@@ -18,9 +25,9 @@
 // Each answer is written before the next request is read. At the end of the
 // input it exits with code 0. A request cut short by the end gets one BAD.
 import type { Bytes, NetworkName, Params } from '../core/index.ts';
-import { Writer, getParams, parseBlock } from '../core/index.ts';
+import { Writer, getParams } from '../core/index.ts';
 import { KIND, STATUS, codeByte, decodeApply, encodeFrame } from './protocol.ts';
-import type { Answer } from './reference.ts';
+import type { Answer, SigsInside } from './reference.ts';
 import { MAX_PAYLOAD, Reference, encodeAnswer } from './reference.ts';
 
 interface Switches {
@@ -35,15 +42,26 @@ interface Switches {
   garbleAfter?: number;
 }
 
-function parse(argv: string[]): { params: Params; sw: Switches } {
+function parse(argv: string[]): { params: Params; sw: Switches; sigs: SigsInside } {
   let network: NetworkName = 'regtest';
+  let sigs: SigsInside = 'none';
+  const sets: [string, string][] = [];
   let backupSwitch: number | null | undefined;
+  let auxSwitch: number | undefined;
   const sw: Switches = { acceptRefused: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
     if (a === '--network') network = next() as NetworkName;
     else if (a === '--backup-switch') backupSwitch = Number(next());
+    else if (a === '--aux-switch') auxSwitch = Number(next());
+    else if (a === '--sigs') sigs = next() as SigsInside;
+    else if (a === '--set') {
+      const kv = next();
+      const at = kv.indexOf('=');
+      if (at < 1) throw new Error(`--set takes name=value, not ${kv}`);
+      sets.push([kv.slice(0, at), kv.slice(at + 1)]);
+    }
     else if (a === '--refuse-height') sw.refuseHeight = Number(next());
     else if (a === '--wrong-d-height') sw.wrongDHeight = Number(next());
     else if (a === '--accept-refused') sw.acceptRefused = true;
@@ -55,15 +73,22 @@ function parse(argv: string[]): { params: Params; sw: Switches } {
     else if (a === '--garble-after') sw.garbleAfter = Number(next());
     else throw new Error(`unknown option ${a}`);
   }
-  const base = getParams(network);
-  const params = backupSwitch === undefined ? base : { ...base, backupSwitchHeight: backupSwitch };
-  return { params, sw };
+  const base: Params = { ...getParams(network) };
+  const fields = base as unknown as Record<string, unknown>;
+  for (const [k, v] of sets) {
+    if (!(k in fields)) throw new Error(`--set: no setting ${k}`);
+    const old = fields[k];
+    fields[k] = v === 'null' ? null : typeof old === 'bigint' ? BigInt(v) : typeof old === 'string' ? v : Number(v);
+  }
+  const withBackup = backupSwitch === undefined ? base : { ...base, backupSwitchHeight: backupSwitch };
+  const params = auxSwitch === undefined ? withBackup : { ...withBackup, auxSwitchHeight: auxSwitch };
+  return { params, sw, sigs };
 }
 
-function heightOf(kind: number, payload: Bytes): number | undefined {
+function heightOf(ref: Reference, kind: number, payload: Bytes): number | undefined {
   if (kind === KIND.PREPARE) {
     try {
-      return parseBlock(payload).header.height;
+      return ref.parse(payload).header.height;
     } catch {
       return undefined;
     }
@@ -72,7 +97,7 @@ function heightOf(kind: number, payload: Bytes): number | undefined {
   const req = decodeApply(payload);
   if (!req) return undefined;
   try {
-    return parseBlock(req.block).header.height;
+    return ref.parse(req.block).header.height;
   } catch {
     return undefined;
   }
@@ -80,7 +105,7 @@ function heightOf(kind: number, payload: Bytes): number | undefined {
 
 // The answer the stand-in gives: the reference's, changed by the test switches.
 function answerFor(ref: Reference, sw: Switches, kind: number, payload: Bytes): Answer {
-  const h = heightOf(kind, payload);
+  const h = heightOf(ref, kind, payload);
   if (kind === KIND.PREPARE && h !== undefined && h === sw.wrongWorkHeaderHeight) {
     const a = ref.handle(kind, payload);
     if (a.status === STATUS.OK) {
@@ -111,8 +136,8 @@ function answerFor(ref: Reference, sw: Switches, kind: number, payload: Bytes): 
 }
 
 function main(): void {
-  const { params, sw } = parse(process.argv.slice(2));
-  const ref = new Reference(params);
+  const { params, sw, sigs } = parse(process.argv.slice(2));
+  const ref = new Reference(params, { sigsInside: sigs });
   let buf: Buffer = Buffer.alloc(0);
   let answered = 0;
   let hung = false;

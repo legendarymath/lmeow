@@ -3,12 +3,17 @@
 import type { Bytes, Params } from '../core/index.ts';
 import { HEADER_BYTES, Reader, Writer, everydayKeyHash, founderKeys, genesisBlock, serializeHeader } from '../core/index.ts';
 
-export const KIND = { INIT: 1, PREPARE: 2, APPLY: 3, UNDO: 4, STATUS: 5 } as const;
+// HELLO is protocol 2 only. A program of protocol 1 answers it BAD, as any unknown kind.
+export const KIND = { INIT: 1, PREPARE: 2, APPLY: 3, UNDO: 4, STATUS: 5, HELLO: 6 } as const;
 export const STATUS = { OK: 0, REFUSE: 1, BAD: 2, OVERFLOW: 3 } as const;
 export const NO_TX = 0xffffffff;
 export const U64_MAX = (1n << 64n) - 1n;
 
-// The refusal codes of CHECKER.md, name to byte.
+// Protocol 1 is the program of launch day. Protocol 2 knows merged mining and the guard.
+// A host speaks protocol 2 only when its network has a switch height (src/checker/NOTES.md).
+export const PROTOCOL_V2 = 2;
+
+// The refusal codes of protocol 1 (CHECKER.md), name to byte. This table does not change.
 export const CODES: Readonly<Record<string, number>> = Object.freeze({
   'bad-block': 1,
   'bad-encoding': 2,
@@ -48,11 +53,23 @@ export const CODES: Readonly<Record<string, number>> = Object.freeze({
   'no-undo': 40,
 });
 
-const NAMES = new Map<number, string>(Object.entries(CODES).map(([k, v]) => [v, k]));
+// The codes protocol 2 adds. bad-block (1) and bad-nonce (22) keep their bytes and gain
+// meanings: bad-block also for a frame that cannot be read, bad-nonce also for a merge mined
+// header whose nonce is not 0 (then with place 0xffffffff).
+export const AUX_CODES: Readonly<Record<string, number>> = Object.freeze({
+  'late-legacy-block': 41,
+  'bad-chain-id': 42,
+  'bad-auxpow': 43,
+});
+
+// Both tables. Every name and every byte is used once.
+export const ALL_CODES: Readonly<Record<string, number>> = Object.freeze({ ...CODES, ...AUX_CODES });
+
+const NAMES = new Map<number, string>(Object.entries(ALL_CODES).map(([k, v]) => [v, k]));
 
 // Throws for a name that is not in the table. Such a name is a fault in the table.
 export function codeByte(name: string): number {
-  const v = CODES[name];
+  const v = ALL_CODES[name];
   if (v === undefined) throw new Error(`refusal code ${name} is not in the code table of CHECKER.md`);
   return v;
 }
@@ -110,9 +127,13 @@ export interface InitSettings {
   reserveAddress: Bytes;
   masterKeyHash: Bytes;
   genesisHeader: Bytes;
+  // Protocol 2 only: the two fields after the first block's header. Null for a protocol 1 INIT.
+  aux: { switchHeight: bigint; chainId: number } | null;
 }
 
 // The INIT payload of a network: its settings and the header of its first block.
+// With a switch height the payload ends with u64 auxSwitchHeight and u32 auxChainId (protocol 2).
+// Without one it is the protocol 1 payload, byte for byte.
 export function encodeInit(params: Params): Bytes {
   const { masterPubKey, reserveAddress } = founderKeys(params);
   const magic = new TextEncoder().encode(params.magic);
@@ -138,6 +159,7 @@ export function encodeInit(params: Params): Bytes {
     .bytes(reserveAddress)
     .bytes(everydayKeyHash(masterPubKey))
     .bytes(serializeHeader(genesisBlock(params).header));
+  if (params.auxSwitchHeight !== null) w.u64(params.auxSwitchHeight).u32(params.auxChainId);
   return w.finish();
 }
 
@@ -168,12 +190,28 @@ export function decodeInit(payload: Bytes): InitSettings | null {
       reserveAddress: r.bytes(32),
       masterKeyHash: r.bytes(32),
       genesisHeader: r.bytes(HEADER_BYTES),
+      aux: null,
     };
-    if (!r.done()) return null;
+    if (!r.done()) {
+      s.aux = { switchHeight: r.u64(), chainId: r.u32() };
+      if (!r.done()) return null;
+    }
     return s;
   } catch {
     return null;
   }
+}
+
+// ---- HELLO (protocol 2) ----
+
+// The answer to HELLO is u32 protocol. decodeHelloAnswer gives null when it is not exactly 4 bytes.
+export function encodeHelloAnswer(protocol: number = PROTOCOL_V2): Bytes {
+  return new Writer().u32(protocol).finish();
+}
+
+export function decodeHelloAnswer(payload: Bytes): number | null {
+  if (payload.length !== 4) return null;
+  return new Reader(payload).u32();
 }
 
 // ---- APPLY ----

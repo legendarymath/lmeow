@@ -5,6 +5,9 @@ import { Writer } from './bytes.ts';
 import { sha3 } from './hash.ts';
 import { ConsensusError } from './errors.ts';
 import { targetFromDifficulty } from './block.ts';
+import { auxEraAt, checkAuxSwitchHeight } from './params.ts';
+import { auxVersion, blockId, isAuxVersion, soloVersion } from './header.ts';
+import { auxLeafOfBlockId, checkAuxPow } from './auxpow.ts';
 
 export const COMMIT_BLOB_BYTES = 156;
 export const WORK_HEADER_BYTES = 80;
@@ -68,4 +71,65 @@ export function powMeetsTarget(powHash: Bytes, difficulty: bigint): boolean {
   let n = 0n;
   for (let i = powHash.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(powHash[i]);
   return n <= targetFromDifficulty(difficulty);
+}
+
+// The version rule, by the header's own height. Below auxSwitchHeight only version 1.
+export function checkVersion(params: Params, header: BlockHeader): void {
+  checkAuxSwitchHeight(params);
+  const v = header.version;
+  if (!auxEraAt(params, header.height)) {
+    if (v !== 1) throw new ConsensusError('bad-version', `header version must be 1, got ${v}`);
+    return;
+  }
+  if (v === soloVersion(params) || v === auxVersion(params)) return;
+  if (v === 1) throw new ConsensusError('late-legacy-block', `version 1 is not allowed from height ${params.auxSwitchHeight}`);
+  throw new ConsensusError('bad-chain-id', `header version ${v} does not carry chain id ${params.auxChainId}`);
+}
+
+// A proof counts as handed in when it is not undefined or null. A store column without a
+// proof may read as null, and an old block must not fail for that.
+function hasProof(auxpow: Bytes | undefined | null): auxpow is Bytes {
+  return auxpow !== undefined && auxpow !== null;
+}
+
+// The one check that says a block's work is good. For a merge mined block the proof must
+// commit to this block id before the parent header's hash is looked at.
+export function checkWork(params: Params, header: BlockHeader, auxpow?: Bytes): void {
+  checkVersion(params, header);
+  if (!isAuxVersion(header.version)) {
+    if (hasProof(auxpow)) throw new ConsensusError('bad-block', 'a proof with a version that has no proof bit');
+    if (!powMeetsTarget(powHash(params, header), header.difficulty)) {
+      throw new ConsensusError('bad-pow', 'proof of work does not meet the target');
+    }
+    return;
+  }
+  if (header.nonce !== 0n) throw new ConsensusError('bad-nonce', `a merge mined header must have nonce 0, got ${header.nonce}`);
+  if (!hasProof(auxpow) || auxpow.length === 0) {
+    throw new ConsensusError('bad-block', 'the version has the proof bit and no proof was given');
+  }
+  const a = checkAuxPow(auxLeafOfBlockId(blockId(header)), params.auxChainId, auxpow);
+  if (!powMeetsTarget(powHashOfWorkHeader(params, a.parentHeader), header.difficulty)) {
+    throw new ConsensusError('bad-pow', 'the parent header does not meet the target');
+  }
+}
+
+export function workOk(params: Params, header: BlockHeader, auxpow?: Bytes): boolean {
+  try {
+    checkWork(params, header, auxpow);
+    return true;
+  } catch (e) {
+    if (e instanceof ConsensusError) return false;
+    throw e;
+  }
+}
+
+// True when a fault belongs to the proof or the frame and not to the block id. The same id with
+// another proof, or with none, may still be valid, so the id must not be marked invalid for it.
+// bad-block counts at any version: a block mined alone can be handed a proof it must not have.
+// The answer is only right for a header that passed checkVersion. A frame fault of a version that
+// is bad for ever, such as 0x101 below the switch height, also says true here. A caller that
+// wants to condemn such an id must run checkVersion first and use its code.
+export function isProofFault(header: BlockHeader, code: string): boolean {
+  if (code === 'bad-block') return true;
+  return isAuxVersion(header.version) && (code === 'bad-auxpow' || code === 'bad-pow');
 }

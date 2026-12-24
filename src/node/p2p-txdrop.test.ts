@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { connect as tcpConnect } from 'node:net';
-import { COIN, minFeeForTx, serializeTx, signKnownKeyTransfer, signTransfer, toHex } from '../core/index.ts';
+import { COIN, minFeeForTx, serializeTx, signKnownKeyTransfer, signTransfer, toHex, txId } from '../core/index.ts';
 import type { Tx } from '../core/index.ts';
 import type { TxResult } from './api.ts';
 import type { ChainState } from './chain.ts';
@@ -48,7 +48,13 @@ async function rawPeer(s: Setup) {
   const sock = tcpConnect({ host: '127.0.0.1', port: s.p2p.port });
   const closed = new Promise<void>((resolve) => sock.on('close', () => resolve()));
   sock.on('error', () => {});
-  sock.resume();
+  // Since round 8c the node reads a transfer only as the answer to its getdata, so the
+  // peer keeps what the node sends and offers each transfer with an inv first.
+  let heard = '';
+  sock.setEncoding('utf8');
+  sock.on('data', (c: string) => {
+    heard += c;
+  });
   const hello = { type: 'hello', magic: regtest.magic, version: 1, height: 0, tipId: '00'.repeat(32), listenPort: 0, nodeId: 'raw' };
   sock.write(JSON.stringify(hello) + '\n');
   await waitFor(() => s.p2p.peers().length === 1, 2000, 'raw peer ready');
@@ -56,9 +62,21 @@ async function rawPeer(s: Setup) {
     closed,
     async sendTx(tx: Tx): Promise<TxResult> {
       const before = s.results.length;
+      const id = toHex(txId(tx));
+      sock.write(JSON.stringify({ type: 'inv', blockIds: [], txIds: [id] }) + '\n');
+      await waitFor(() => heard.includes(`"type":"getdata","blockIds":[],"txIds":["${id}"`), 2000, 'the getdata');
       sock.write(JSON.stringify({ type: 'tx', hex: toHex(serializeTx(tx)) }) + '\n');
       await waitFor(() => s.results.length > before, 2000, 'tx handled');
       return s.results[before];
+    },
+    // Offers each transfer with an inv, in order, and gives back the ids of the node's next getdata.
+    async offer(txs: Tx[]): Promise<string[]> {
+      const mark = heard.length;
+      for (const tx of txs) sock.write(JSON.stringify({ type: 'inv', blockIds: [], txIds: [toHex(txId(tx))] }) + '\n');
+      await waitFor(() => heard.slice(mark).includes('{"type":"getdata"'), 2000, 'a getdata');
+      const rest = heard.slice(mark);
+      const at = rest.indexOf('{"type":"getdata"');
+      return (JSON.parse(rest.slice(at, rest.indexOf('\n', at))) as { txIds: string[] }).txIds;
     },
     close: () => sock.destroy(),
   };
@@ -104,9 +122,16 @@ test('a peer is kept for a stale nonce, an unknown key, a low fee, too little ba
     const carol = addr('carol');
     const t0 = signTransfer(regtest, s.alice, { nonce: 0, to: carol, amount: COIN, fee: FEE });
     assert.equal(codeOf(await peer.sendTx(t0)), 'accepted');
-    assert.equal(codeOf(await peer.sendTx(t0)), 'known');
-
     const stale = signTransfer(regtest, s.alice, { nonce: 0, to: carol, amount: 2n * COIN, fee: FEE });
+    // Round 8c: a node never asks for a transfer it holds, so an unasked copy is never read. The
+    // peer offers t0 (held) and then stale (new): the node's next getdata names stale and not t0,
+    // the peer is kept, and the waiting list is unchanged.
+    const held = s.chain.mempool().length;
+    const ask = await peer.offer([t0, stale]);
+    assert.ok(ask.includes(toHex(txId(stale))) && !ask.includes(toHex(txId(t0))), `asked for ${ask.join(',')}`);
+    assert.equal(s.p2p.peers().length, 1);
+    assert.equal(s.chain.mempool().length, held);
+
     assert.equal(codeOf(await peer.sendTx(stale)), 'bad-nonce');
 
     const bob = testKey('bob');

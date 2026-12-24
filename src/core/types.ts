@@ -101,6 +101,9 @@ export interface BlockHeader {
 export interface Block {
   header: BlockHeader;
   txs: Tx[];
+  // The merged mining proof, exactly the bytes a pool hands in. Present only in a merge mined
+  // block. It is not part of the block id.
+  auxpow?: Bytes;
 }
 
 export interface Account {

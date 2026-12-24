@@ -105,8 +105,9 @@ test('ATTACK one silent connection with the default hello time stays no longer t
 
 test('ATTACK 32 connections that said hello: a stranger is refused, an address of the keep list still gets in', async () => {
   const clock = new Clock();
-  const a = await node(clock, 1);
-  const k = await node(clock, 1, { keep: ['127.0.0.1'] });
+  // Round 7: every connection here comes from 127.0.0.1, so the cap of 4 per address is set high.
+  const a = await node(clock, 1, { inboundPerAddress: 64 });
+  const k = await node(clock, 1, { keep: ['127.0.0.1'], inboundPerAddress: 64 });
   const held: Awaited<ReturnType<typeof raw>>[] = [];
   try {
     for (let i = 0; i < 32; i++) held.push(await raw(a.p2p.port, true), await raw(k.p2p.port, true));
@@ -126,7 +127,10 @@ test('ATTACK 32 connections that said hello: a stranger is refused, an address o
 
 test('ATTACK a peer that asks for blocks and never reads is let go when its backlog passes the limit', async () => {
   const clock = new Clock();
-  const a = await node(clock, 60, { sendBacklog: 256 * 1024 });
+  // Round 7: asks now wait while the peer is held, so its backlog stays near one answer. The
+  // limit is set below one answer of 50 blocks, so the last line is still reached. The memory
+  // threat itself is covered by p2p-r7-h7.test.ts, "a peer that asks and never reads".
+  const a = await node(clock, 60, { sendBacklog: 16 * 1024 });
   try {
     const s = await raw(a.p2p.port, true);
     await waitFor(() => a.p2p.peers().length === 1, 2000, 'ready');
@@ -140,14 +144,15 @@ test('ATTACK a peer that asks for blocks and never reads is let go when its back
   }
 });
 
-test('ATTACK inv and getdata lists longer than 1,000 ids drop the sender, 1,000 do not', async () => {
+test('ATTACK inv and getdata lists longer than 16 ids drop the sender, 16 do not', async () => {
   const clock = new Clock();
   const a = await node(clock, 2);
   try {
     const ok = await raw(a.p2p.port, true);
     await waitFor(() => a.p2p.peers().length === 1, 2000, 'ready');
-    ok.send({ type: 'inv', blockIds: [], txIds: Array.from({ length: 1000 }, (_, i) => id(i + 1)) });
-    ok.send({ type: 'getdata', blockIds: Array.from({ length: 1000 }, () => toHex(a.chain.tip().id)), txIds: [] });
+    // Round 7 (H10): the list limit is 16, down from 1,000.
+    ok.send({ type: 'inv', blockIds: [], txIds: Array.from({ length: 16 }, (_, i) => id(i + 1)) });
+    ok.send({ type: 'getdata', blockIds: Array.from({ length: 16 }, () => toHex(a.chain.tip().id)), txIds: [] });
     ok.send({ type: 'getpeers' });
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(ok.isClosed(), false);
@@ -156,15 +161,21 @@ test('ATTACK inv and getdata lists longer than 1,000 ids drop the sender, 1,000 
 
     for (const msg of [
       { type: 'inv', blockIds: Array.from({ length: 150_000 }, (_, i) => id(i + 1)), txIds: [] },
-      { type: 'getdata', blockIds: Array.from({ length: 1001 }, () => toHex(a.chain.tip().id)), txIds: [] },
-      { type: 'getdata', blockIds: [], txIds: Array.from({ length: 1001 }, (_, i) => id(i)) },
+      { type: 'getdata', blockIds: Array.from({ length: 17 }, () => toHex(a.chain.tip().id)), txIds: [] },
+      { type: 'getdata', blockIds: [], txIds: Array.from({ length: 17 }, (_, i) => id(i)) },
       { type: 'blocks', blocks: Array.from({ length: 1001 }, () => '00') },
+      // Round 8c: each guard at its own edge. Over the list cap, under the line cap.
+      { type: 'inv', blockIds: [], txIds: Array.from({ length: 17 }, (_, i) => id(i + 1)) },
+      { type: 'inv', blockIds: [], txIds: Array.from({ length: 200 }, (_, i) => id(i + 1)) },
     ]) {
       const bad = await raw(a.p2p.port, true);
       bad.send(msg);
       await waitFor(() => bad.isClosed(), 3000, `${msg.type} sender dropped`);
     }
-    assert.ok(a.lines.some((l) => l.includes('list of 150000 ids')));
+    // Round 8c: the 10 MB list is stopped by the line cap before the parse.
+    assert.ok(a.lines.some((l) => /line of \d+ characters that answers nothing it was asked/.test(l)));
+    assert.ok(a.lines.some((l) => l.includes('list of 17 ids')));
+    assert.ok(a.lines.some((l) => l.includes('list of 200 ids')));
     assert.ok(a.lines.some((l) => l.includes('answer of 1001 blocks')));
   } finally {
     await a.stop();
@@ -212,6 +223,13 @@ test('ATTACK text meant to forge log lines: every line stays one line, stranger 
     await waitFor(() => s2.isClosed(), 2000, 'early type dropped');
     const s3 = await raw(a.p2p.port, true);
     await waitFor(() => a.p2p.peers().length === 1, 2000, 'ready');
+    // Since round 8c a transfer line is read only as the answer to a getdata, so it is offered first.
+    let heard3 = '';
+    s3.sock.on('data', (c: Buffer) => {
+      heard3 += c.toString('utf8');
+    });
+    s3.send({ type: 'inv', blockIds: [], txIds: [id(7)] });
+    await waitFor(() => heard3.includes(`"txIds":["${id(7)}"`), 2000, 'the getdata');
     s3.send({ type: 'tx', hex: { toString: 1 } });
     s3.send({ type: 'block', hex: forged });
     await waitFor(() => s3.isClosed(), 2000, 'bad message dropped');

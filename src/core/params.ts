@@ -8,6 +8,19 @@ export const BACKUP_SIG_BYTES = 16_224;
 export const HASH_BYTES = 32;
 export const BURN_ID_BYTES = 64;
 export const HEADER_BYTES = 172;
+// Merged mining (docs/design/MERGED_MINING.md). Limits on the proof a merge mined block carries.
+// A real parent coinbase is 161 to 244 bytes and a real proof 539 to 836 (nine Dogecoin blocks).
+// 20,000 bytes leave room for about 580 payout outputs. 22,100 is that plus both branches at
+// their limit, the two indexes, the 32 byte field and the 80 byte parent header.
+export const MAX_AUXPOW_BYTES = 22_100;
+export const MAX_PARENT_COINBASE_BYTES = 20_000;
+// Litecoin and every chain built on Bitcoin allow 2 to 100 bytes in a coinbase input script.
+export const MAX_PARENT_COINBASE_SCRIPT_BYTES = 100;
+export const MAX_AUX_BRANCH = 30;
+// The guard on the difficulty rule, counted in target block times. Up to GRACE + STEP of silence
+// nothing changes. Then the difficulty halves, and once more for every further STEP.
+export const GUARD_GRACE_T = 10;
+export const GUARD_STEP_T = 6;
 
 export type NetworkName = 'main' | 'testnet' | 'regtest';
 
@@ -54,6 +67,11 @@ export interface Params {
   // everyday era. A number S: blocks at height S and above accept only backup signatures.
   // It is not set on any network at launch. Setting it is a rule change for every node.
   backupSwitchHeight: number | null;
+  // Merged mining and the difficulty guard switch on together at this height. null: not set,
+  // every block follows the rules of launch day. Setting it is a rule change for every node.
+  auxSwitchHeight: number | null;
+  // This chain's number in a pool's merged mining tree. The same on every network.
+  auxChainId: number;
   // Blocks written into the program itself: at each listed height only the
   // block with this id is accepted. Heights rise strictly. No signature is
   // involved, so these hold whatever happens to a signature scheme. Empty on
@@ -86,11 +104,16 @@ const shared = {
   checkpointConfirmations: 2,
   checkpointEndHeight: 259_200,
   backupSwitchHeight: null,
+  auxSwitchHeight: null,
+  auxChainId: 77,
   fixedCheckpoints: [] as readonly FixedCheckpoint[],
 } as const;
 
 const main: Params = {
   ...shared,
+  // The switch height of merged mining and the stall guard. Named by the owner on 2026-12-23
+  // as the block nearest to 7:00 PM Eastern (00:00 UTC on 2026-12-24).
+  auxSwitchHeight: 1380,
   name: 'main',
   magic: 'LMEOW-MAIN-1',
   addressPrefix: 'lmeow',
@@ -166,6 +189,20 @@ export function lastFixedCheckpointHeight(params: Params): number {
 
 export function backupEraAt(params: Params, height: number): boolean {
   return params.backupSwitchHeight !== null && height >= params.backupSwitchHeight;
+}
+
+// A switch height is null or a whole number of at least 1. Height 0 is the genesis block, which
+// is version 1 on every network. A wrong value is a setup fault, so the error is a plain Error.
+// checkVersion runs this for every header. auxEraAt does not, because the guard's tests use 0.
+export function checkAuxSwitchHeight(params: Params): void {
+  const s = params.auxSwitchHeight;
+  if (s === null) return;
+  if (!Number.isSafeInteger(s) || s < 1) throw new Error(`auxSwitchHeight must be null or a whole number of at least 1, got ${s}`);
+}
+
+// True when a block at this height follows the merged mining rules and the difficulty guard.
+export function auxEraAt(params: Params, height: number): boolean {
+  return params.auxSwitchHeight !== null && height >= params.auxSwitchHeight;
 }
 
 export function getParams(name: NetworkName): Params {

@@ -95,7 +95,8 @@ test('FIXED F1: with four silent waiters, a peer with real work still gets every
   };
   const real = mk('real', 3, 30);
   const junk = [mk('s1', 5, 1), mk('s2', 6, 1), mk('s3', 7, 1), mk('s4', 8, 1)];
-  const an = node(a, { ...EMPTY, farTurnMaxMs: 300, syncTimeoutMs: 60_000 });
+  // Round 7: five peers from 127.0.0.1, so the cap of 4 inbound per address is set high.
+  const an = node(a, { ...EMPTY, farTurnMaxMs: 300, syncTimeoutMs: 60_000, inboundPerAddress: 64 });
   await an.p2p.start();
   const socks: Socket[] = [];
   // When the honest peer was asked, and from where.

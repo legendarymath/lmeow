@@ -69,11 +69,12 @@ test('every API route returns its documented shape', async () => {
     assert.equal(s.status, 200);
     assert.equal(s.headers.get('access-control-allow-origin'), '*');
     assert.deepEqual(Object.keys(s.body).sort(), [
-      'alarm', 'alarmHeight', 'backupSwitchHeight', 'chainWork', 'difficulty', 'genesisId', 'hashrateEstimate', 'height',
+      'alarm', 'alarmHeight', 'auxSwitchHeight', 'backupSwitchHeight', 'chainWork', 'difficulty', 'genesisId', 'hashrateEstimate', 'height',
       'lastCheckpoint', 'lowestBlock', 'mempoolSize', 'minFeePerByte', 'network', 'peers', 'pruned', 'supply', 'syncing', 'tipId',
     ]);
     assert.equal(s.body.network, 'regtest');
     assert.equal(s.body.backupSwitchHeight, null);
+    assert.equal(s.body.auxSwitchHeight, null);
     assert.equal(s.body.genesisId, toHex(genesisId(params)));
     assert.equal(s.body.genesisId, toHex(blockId(chain.blockAt(0)!.header)));
     assert.equal(s.body.height, 3);
@@ -132,7 +133,7 @@ test('every API route returns its documented shape', async () => {
     const tpl = await get(api, `/mining/template?miner=${recipientText}`);
     assert.equal(tpl.status, 200);
     assert.deepEqual(Object.keys(tpl.body).sort(), [
-      'difficulty', 'headerHex', 'height', 'pow', 'reward', 'target', 'templateId', 'txCount',
+      'difficulty', 'difficultyUntil', 'headerHex', 'height', 'pow', 'reward', 'target', 'templateId', 'txCount', 'version',
     ]);
     assert.equal(tpl.body.headerHex.length, 344);
     assert.equal(tpl.body.pow, 'sha3');
@@ -526,13 +527,14 @@ test('no new sync with a peer whose chain was refused until it announces a new b
   }
 });
 
-test('GET /events serves at most 64 streams and answers 503 beyond that', async () => {
+test('GET /events serves at most 64 streams, at most 4 to one address, and answers 503 beyond that', async () => {
   const chain = new FakeChain();
   const api = await startApi({ chain, port: 0 });
   const open: ClientRequest[] = [];
-  const openStream = () =>
+  // Round 7 (H3): the cap per address is 4, so the 64 come from 16 loopback addresses.
+  const openStream = (from = '127.0.0.1') =>
     new Promise<number>((resolve, reject) => {
-      const req = httpGet({ host: '127.0.0.1', port: api.port, path: '/events', agent: false }, (res) => {
+      const req = httpGet({ host: '127.0.0.1', port: api.port, path: '/events', agent: false, localAddress: from }, (res) => {
         res.resume();
         resolve(res.statusCode ?? 0);
       });
@@ -540,8 +542,8 @@ test('GET /events serves at most 64 streams and answers 503 beyond that', async 
       open.push(req);
     });
   try {
-    for (let i = 0; i < 64; i++) assert.equal(await openStream(), 200);
-    assert.equal(await openStream(), 503);
+    for (let a = 0; a < 16; a++) for (let i = 0; i < 4; i++) assert.equal(await openStream(`127.0.0.${a + 1}`), 200);
+    assert.equal(await openStream('127.0.0.17'), 503);
     await waitFor(() => chain.listenerCount('block') === 64, 2000, '64 listeners');
   } finally {
     for (const req of open) req.destroy();

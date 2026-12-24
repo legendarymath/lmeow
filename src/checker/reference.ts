@@ -1,21 +1,39 @@
-// The node's verdict in the checker's format. Every rule comes from the node's
-// own functions in src/core. Nothing here states a consensus rule a second time.
-// Its answers are the bytes the rattle program must give.
+// The node's verdict in the checker's format. Its answers are the bytes the rattle program must give.
+// Protocol 1 (no switch height): every rule comes from the node's own functions in src/core, as on
+// launch day. Only the block reader is a copy here, the one of launch day, because the node's
+// reader now reads the merged mining frame.
+// Protocol 2 (a switch height): the block reader and the header rule are this file's own copy of
+// the rule (readBlock, judgeHeader, guardDifficulty), written from docs/design/MERGED_MINING_WP3_ORDER.md
+// and tested against src/core. They call only the node's hash, work, proof and base difficulty functions.
 import type { Account, Block, BlockHeader, Bytes, Params, StateDelta, StateReader, Tx } from '../core/index.ts';
 import {
   ConsensusError,
+  GUARD_GRACE_T,
+  GUARD_STEP_T,
+  HEADER_BYTES,
+  MAX_AUXPOW_BYTES,
+  Reader,
   Writer,
   applyBlock,
   backupVerify,
   blockId,
+  checkAuxPow,
+  checkAuxSwitchHeight,
   equal,
   founderKeys,
   genesisBlock,
   genesisState,
   isBackupTx,
   isRelease,
-  parseBlock,
+  medianTimePast,
+  nextDifficulty,
+  parseAuxPow,
   parseHeader,
+  powHash,
+  powHashOfWorkHeader,
+  powMeetsTarget,
+  readHeader,
+  readTx,
   tagged,
   toHex,
   txSender,
@@ -27,7 +45,7 @@ import {
   workHeader,
 } from '../core/index.ts';
 import type { PrepareEntry } from './protocol.ts';
-import { KIND, NO_TX, STATUS, U64_MAX, decodeApply, decodeInit, encodeFrame, encodeInit, encodePrepareAnswer, refusePayload } from './protocol.ts';
+import { KIND, NO_TX, STATUS, U64_MAX, decodeApply, decodeInit, encodeFrame, encodeHelloAnswer, encodeInit, encodePrepareAnswer, refusePayload } from './protocol.ts';
 import { blockDigest, initDigest } from './digest.ts';
 
 // The node checks a header against at most this many headers before it (src/node/chain.ts).
@@ -52,6 +70,112 @@ export const MAX_PAYLOAD = 67_108_864;
 
 // Codes the node gives for the block as a whole inside applyBlock, before the loop over transactions.
 const BLOCK_LEVEL_APPLY_CODES = new Set(['miner-is-reserve', 'too-many-releases']);
+
+// ---- the block reader and the header rule, this file's own copy ----
+
+function fail(code: string, message: string): never {
+  throw new ConsensusError(code, message);
+}
+
+// Dogecoin's VERSION_AUXPOW bit. A block whose version has it carries a proof.
+const PROOF_BIT = 0x100;
+// The chain id every network has (params.auxChainId). A protocol 2 INIT must carry it.
+export const AUX_CHAIN_ID = 77;
+// A transaction is far larger than this, so a larger count cannot fit (the node's MIN_TX_BYTES).
+const MIN_TX_BYTES = 1000;
+
+// Reads block bytes. framed false: the layout of launch day, header then body, whatever the
+// version says. framed true (protocol 2): when the version has the proof bit, at any height,
+// the header is followed by u32 proofLength and the proof, then the body. Codes as src/core/block.ts.
+export function readBlock(bytes: Bytes, framed: boolean): Block {
+  if (bytes.length < HEADER_BYTES + 4) fail('bad-block', 'block too short');
+  const r = new Reader(bytes);
+  const header = readHeader(r);
+  let frame = 0;
+  let auxpow: Bytes | undefined;
+  if (framed && (header.version & PROOF_BIT) !== 0) {
+    const n = r.u32();
+    if (n === 0) fail('bad-block', 'the version has the proof bit and the block has no proof');
+    if (n > MAX_AUXPOW_BYTES) fail('bad-block', `proof of ${n} bytes, at most ${MAX_AUXPOW_BYTES}`);
+    // The length, the proof and the 4 byte transaction count must fit.
+    if (n > bytes.length - HEADER_BYTES - 8) fail('bad-block', `proof of ${n} bytes does not fit in ${bytes.length} bytes`);
+    auxpow = r.bytes(n);
+    frame = 4 + n;
+  }
+  const count = r.u32();
+  if (count > (bytes.length - HEADER_BYTES - frame - 4) / MIN_TX_BYTES) fail('bad-block', `transaction count ${count} does not fit in ${bytes.length} bytes`);
+  const txs: Tx[] = [];
+  for (let i = 0; i < count; i++) txs.push(readTx(r));
+  r.assertDone();
+  return auxpow === undefined ? { header, txs } : { header, auxpow, txs };
+}
+
+// The guard (docs/design/MERGED_MINING.md section 8): from the switch height the difficulty a
+// header must carry depends on its own timestamp. Below it, and with no switch height, it is the
+// base rule, nextDifficulty, unchanged.
+export function guardDifficulty(params: Params, prev: BlockHeader[], height: number, timestamp: number): bigint {
+  const base = nextDifficulty(params, prev);
+  if (params.auxSwitchHeight === null || height < params.auxSwitchHeight || prev.length === 0) return base;
+  // The highest stamp among the same last n + 1 headers the base rule reads.
+  const n = Math.min(params.difficultyWindow, prev.length - 1);
+  let top = 0;
+  for (let i = prev.length - 1 - n; i < prev.length; i++) if (prev[i].timestamp > top) top = prev[i].timestamp;
+  const T = BigInt(params.targetBlockTime);
+  const gap = BigInt(timestamp) - BigInt(top);
+  if (gap < BigInt(GUARD_GRACE_T + GUARD_STEP_T) * T) return base;
+  // gap is at least 16 T here, so k is at least 1 and the division rounds down.
+  const k = (gap - BigInt(GUARD_GRACE_T) * T) / (BigInt(GUARD_STEP_T) * T);
+  if (base <= params.minDifficulty) return base;
+  if (k >= 128n) return params.minDifficulty;
+  const d = base >> k;
+  return d < params.minDifficulty ? params.minDifficulty : d;
+}
+
+const U32_LIMIT_N = 2 ** 32;
+
+// The header rule of protocol 2, check for check in the order of MERGED_MINING_WP3_ORDER.md.
+// Throws a ConsensusError with the code of the first check that fails. auxpow: the proof the
+// block carries, undefined for a block without one.
+export function judgeHeader(params: Params, h: BlockHeader, auxpow: Bytes | undefined, prev: BlockHeader[], now: number): void {
+  const era = params.auxSwitchHeight !== null && h.height >= params.auxSwitchHeight;
+  const solo = ((params.auxChainId << 16) | 1) >>> 0;
+  const merged = (solo | PROOF_BIT) >>> 0;
+  const hasBit = (h.version & PROOF_BIT) !== 0;
+  // 1. The version, by the header's own height.
+  if (!era) {
+    if (h.version !== 1) fail('bad-version', `header version must be 1, got ${h.version}`);
+  } else if (h.version !== solo && h.version !== merged) {
+    if (h.version === 1) fail('late-legacy-block', `version 1 is not allowed from height ${params.auxSwitchHeight}`);
+    fail('bad-chain-id', `header version ${h.version} does not carry chain id ${params.auxChainId}`);
+  }
+  // 2 and 3.
+  if (h.timestamp >= U32_LIMIT_N) fail('time-over-u32', `timestamp ${h.timestamp} is not below 2^32`);
+  if (h.nonce >= BigInt(U32_LIMIT_N)) fail('nonce-over-u32', `nonce ${h.nonce} is not below 2^32`);
+  // 4. A merge mined header has nonce 0.
+  if (era && hasBit && h.nonce !== 0n) fail('bad-nonce', `a merge mined header must have nonce 0, got ${h.nonce}`);
+  // 5 to 9.
+  const parent = prev[prev.length - 1];
+  if (!parent) fail('no-parent', 'header validation needs at least the parent header');
+  if (h.height !== parent.height + 1) fail('bad-height', `height ${h.height} does not follow ${parent.height}`);
+  if (!equal(h.prevId, blockId(parent))) fail('bad-prev', 'prevId is not the id of the parent block');
+  const mtp = medianTimePast(params, prev);
+  if (h.timestamp <= mtp) fail('time-too-old', `timestamp ${h.timestamp} is not above median time past ${mtp}`);
+  if (h.timestamp > now + params.futureTimeLimit) fail('time-too-new', `timestamp ${h.timestamp} is too far ahead of ${now}`);
+  // 10. The difficulty, by the guard from the switch height.
+  const expected = guardDifficulty(params, prev, h.height, h.timestamp);
+  if (h.difficulty !== expected) fail('bad-difficulty', `difficulty ${h.difficulty} should be ${expected}`);
+  // 11. The work. Version and nonce have passed, so a header with the bit is merge mined here.
+  if (!hasBit) {
+    // The reader gives no proof for such a version. Kept so the rule is whole.
+    if (auxpow !== undefined) fail('bad-block', 'a proof with a version that has no proof bit');
+    if (!powMeetsTarget(powHash(params, h), h.difficulty)) fail('bad-pow', 'proof of work does not meet the target');
+    return;
+  }
+  if (auxpow === undefined || auxpow.length === 0) fail('bad-block', 'the version has the proof bit and no proof was given');
+  // The commitment to this block id comes before the parent header's hash is looked at.
+  const a = checkAuxPow(blockId(h).slice().reverse(), params.auxChainId, auxpow);
+  if (!powMeetsTarget(powHashOfWorkHeader(params, a.parentHeader), h.difficulty)) fail('bad-pow', 'the parent header does not meet the target');
+}
 
 interface Undo {
   accounts: Map<string, Account | undefined>;
@@ -116,10 +240,22 @@ export class Reference {
   // entry with scheme 0 and a key. 'both' also recomputes scheme 1.
   readonly sigsInside: SigsInside;
 
+  // Protocol 2: the network has a switch height. Without one this is the program of launch day.
+  readonly v2: boolean;
+
   // params: the network the test stream is made for. INIT must carry exactly its settings.
   constructor(params: Params, opts: { sigsInside?: SigsInside } = {}) {
+    // A switch height that is not null or a safe whole number of at least 1 is a fault of the
+    // setup, not of a block. The reference refuses it here, at start, with the core's plain Error.
+    checkAuxSwitchHeight(params);
     this.params = params;
     this.sigsInside = opts.sigsInside ?? 'none';
+    this.v2 = params.auxSwitchHeight !== null;
+  }
+
+  // Block bytes the way this protocol reads them.
+  parse(bytes: Bytes): Block {
+    return readBlock(bytes, this.v2);
   }
 
   // Whether the checker recomputes this entry in the present mode.
@@ -212,6 +348,8 @@ export class Reference {
   handle(kind: number, payload: Bytes): Answer {
     if (payload.length > MAX_PAYLOAD) return answer(STATUS.BAD);
     if (kind === KIND.INIT) return this.init(payload);
+    // HELLO: protocol 2, before INIT, with no payload. Changes nothing.
+    if (kind === KIND.HELLO && this.v2 && !this.inited) return payload.length === 0 ? answer(STATUS.OK, encodeHelloAnswer()) : answer(STATUS.BAD);
     if (!this.inited) return answer(STATUS.BAD);
     if (kind === KIND.PREPARE) return this.prepare(payload);
     if (kind === KIND.APPLY) return this.apply(payload);
@@ -228,6 +366,9 @@ export class Reference {
     if (s.pow > 1 || s.hasSwitch > 1) return answer(STATUS.BAD);
     if (s.hasSwitch === 0 && s.backupSwitchHeight !== 0n) return answer(STATUS.BAD);
     if (s.hasSwitch === 1 && (s.backupSwitchHeight < 1n || s.backupSwitchHeight > SAFE)) return answer(STATUS.BAD);
+    // The two fields of protocol 2. A protocol 1 program has no such fields: the payload is too long.
+    if (s.aux && !this.v2) return answer(STATUS.BAD);
+    if (s.aux && (s.aux.switchHeight < 1n || s.aux.switchHeight > SAFE || s.aux.chainId !== AUX_CHAIN_ID)) return answer(STATUS.BAD);
     // The settings every network shares are fixed (CHECKER.md, INIT).
     const f = FIXED;
     if (
@@ -275,21 +416,31 @@ export class Reference {
   private prepare(payload: Bytes): Answer {
     let block: Block;
     try {
-      block = parseBlock(payload);
+      block = this.parse(payload);
     } catch (e) {
       return answer(STATUS.REFUSE, refusePayload(codeOf(e), NO_TX));
     }
-    const wh = this.workHeaderOrCode(block.header);
+    const wh = this.workHeaderOrCode(block);
     if (typeof wh === 'string') return answer(STATUS.REFUSE, refusePayload(wh, NO_TX));
     return answer(STATUS.OK, encodePrepareAnswer(wh, this.prepareEntries(block)));
   }
 
   // The work header, or the code that says why the header cannot have one.
   // The codes are the ones validateHeader gives for the same fields.
-  private workHeaderOrCode(h: BlockHeader): Bytes | string {
+  // Protocol 2, a block that carries a proof: the 80 bytes are the parent header of the proof,
+  // and a proof that does not parse gives bad-auxpow.
+  private workHeaderOrCode(block: Block): Bytes | string {
+    const h = block.header;
     if (h.timestamp >= U32_LIMIT) return 'time-over-u32';
     if (h.nonce >= BigInt(U32_LIMIT)) return 'nonce-over-u32';
     if (h.difficulty < 1n) return 'bad-difficulty';
+    if (block.auxpow !== undefined) {
+      try {
+        return parseAuxPow(block.auxpow).parentHeader;
+      } catch (e) {
+        return codeOf(e);
+      }
+    }
     try {
       return workHeader(h);
     } catch (e) {
@@ -303,7 +454,7 @@ export class Reference {
     if (req.answers.some((b) => b > 1)) return answer(STATUS.BAD);
     let block: Block;
     try {
-      block = parseBlock(req.block);
+      block = this.parse(req.block);
     } catch (e) {
       return answer(STATUS.REFUSE, refusePayload(codeOf(e), NO_TX));
     }
@@ -334,7 +485,8 @@ export class Reference {
     // validateHeader computes the real hash of the work header and judges that one.
     const now = req.now > SAFE ? Number.POSITIVE_INFINITY : Number(req.now);
     try {
-      validateHeader(this.params, block.header, { prevHeaders: this.headers(), now });
+      if (this.v2) judgeHeader(this.params, block.header, block.auxpow, this.headers(), now);
+      else validateHeader(this.params, block.header, { prevHeaders: this.headers(), now });
     } catch (e) {
       return answer(STATUS.REFUSE, refusePayload(codeOf(e), NO_TX));
     }

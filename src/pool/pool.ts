@@ -5,6 +5,8 @@ import { randomBytes } from 'node:crypto';
 import {
   decodeAddress,
   encodeAddress,
+  equal,
+  founderKeys,
   fromHex,
   isValidAddress,
   parseHeader,
@@ -147,6 +149,11 @@ export class Pool {
   private banned = new Map<string, number>();
   private ipInvalid = new Map<string, IpRecord>();
   private limits: PoolLimits;
+  // Every node refuses a transfer to the reserve for good (core/state.ts, to-reserve).
+  // It is the only address that core refuses as a recipient.
+  private reserve: Uint8Array;
+  // Addresses that already have their held back line in the log of this run.
+  private heldLogged = new Set<string>();
   // The newest job made, handed to a connection that starts work.
   private lastJob: Job | null = null;
   private connSeq = 0;
@@ -173,6 +180,7 @@ export class Pool {
     this.node = new NodeClient(cfg.nodeUrl);
     this.key = cfg.key;
     this.address = encodeAddress(cfg.params, this.key.address);
+    this.reserve = founderKeys(cfg.params).reserveAddress;
     this.now = opts.now ?? Date.now;
     this.log = opts.log ?? ((line) => console.log(`${new Date().toISOString()} ${line}`));
     this.limits = { ...DEFAULT_LIMITS, ...opts.limits };
@@ -455,6 +463,10 @@ export class Pool {
       this.reply(c, id, false, err(20, `username must be your ${this.cfg.params.addressPrefix}1... address, optionally followed by .worker`));
       return this.countInvalid(c);
     }
+    if (this.isReserve(address)) {
+      this.reply(c, id, false, err(20, 'this is the reserve address of the network, no transfer can pay it. Use your own address'));
+      return this.countInvalid(c);
+    }
     if (!c.users.has(username) && c.users.size >= MAX_USERS_PER_CONN) {
       this.reply(c, id, false, err(20, `at most ${MAX_USERS_PER_CONN} workers per connection`));
       return this.countInvalid(c);
@@ -660,11 +672,26 @@ export class Pool {
     await this.payouts();
   }
 
+  // Compares the decoded bytes. An address in capital letters is the same address.
+  private isReserve(address: string): boolean {
+    return equal(decodeAddress(this.cfg.params, address), this.reserve);
+  }
+
+  // A ledger from before this check can hold credits for the reserve. They stay in the ledger and are never signed.
+  private heldBack(address: string, bal: bigint): boolean {
+    if (!this.isReserve(address)) return false;
+    if (!this.heldLogged.has(address)) {
+      this.heldLogged.add(address);
+      this.log(`payout held back: ${formatLmeow(bal)} LMEOW credited to the reserve address ${address}, which no transfer can pay. The credits stay in the ledger`);
+    }
+    return true;
+  }
+
   private async payouts(): Promise<void> {
     if (!(await this.resolveOutstanding())) return;
 
     const due = [...this.ledger.balances()]
-      .filter(([, bal]) => bal >= this.cfg.payoutThreshold)
+      .filter(([address, bal]) => bal >= this.cfg.payoutThreshold && !this.heldBack(address, bal))
       .sort((a, b) => (a[0] < b[0] ? -1 : 1));
     if (due.length === 0) return;
 

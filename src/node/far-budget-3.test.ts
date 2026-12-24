@@ -378,6 +378,8 @@ test('P8: a resume height is used only while the slow mark lasts and is cleared 
     net.markSlow(p, 5);
     p.slowUntil = 0;
     p.height = 45;
+    // Round 7 (H6): the choice of the sync place reads the claimed height.
+    p.claimed = 45;
     net.syncFromAnotherPeer();
     await waitFor(() => asked.length >= 1, 2000, 'a sync');
     assert.equal(asked[0], 41, 'from our tip, not from the old resume height');
