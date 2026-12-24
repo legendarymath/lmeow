@@ -3,11 +3,13 @@ import type { AddressInfo, Server, Socket } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import {
   ConsensusError,
+  HEADER_BYTES,
   blockId,
   equal,
   parseBlock,
   parseCert,
   parseCheckpoint,
+  parseHeader,
   parseTx,
   serializeBlock,
   serializeCert,
@@ -193,7 +195,8 @@ const MAX_TX_CHARS = 64 * 1024;
 const MAX_PEERS_CHARS = 128 * 1024;
 // Input of all peers together that waits, unfinished lines included (PP10), in characters. A
 // character takes one or two bytes, so this is at most 256 MiB of memory. Past it one of
-// the peers that hold more than INPUT_LARGE is let go without a ban.
+// the peers that hold more than INPUT_LARGE has its unfinished block answer left unread, or is
+// let go without a ban when it holds something else.
 const MAX_INPUT_TOTAL = 128 * 1024 * 1024;
 const INPUT_LARGE = 1024 * 1024;
 const INPUT_STEP = 64 * 1024;
@@ -586,6 +589,9 @@ class Peer {
   partChars = 0;
   // The most characters the unfinished line may have, from its first ones. null: not looked at yet.
   partCap: number | null = null;
+  // Set while the rest of a block answer is left unread (see inputTotal): its length so far and
+  // the id of its block, or null when its header does not read.
+  unread: { chars: number; id: string | null } | null = null;
   // Where a far fork this peer shows is weighed (chain.ts, ForkSlot).
   slot: ForkSlot = { probe: null };
   // The far fork bill of a peer whose address is never banned (see P2P.farBill).
@@ -1131,12 +1137,16 @@ export class P2P implements NetControl {
 
   // A connection that has not said hello in time is let go without a ban. An inbound one has
   // this long from the moment it came, one this node dialed from the moment it was made (PP15).
-  // A persistent peer is then dialed again.
+  // A persistent peer is then dialed again. After a long piece of work the timers run before the
+  // sockets are read, so the end is judged after the next read of the sockets: a hello that came
+  // in time counts.
   private helloLater(peer: Peer): void {
     const t = setTimeout(() => {
       this.timers.delete(t);
       peer.helloTimer = null;
-      if (!peer.ready && !peer.socket.destroyed) this.part(peer, 'no hello in time');
+      setImmediate(() => {
+        if (!peer.ready && !peer.socket.destroyed) this.part(peer, 'no hello in time');
+      });
     }, this.opts.helloTimeoutMs ?? HELLO_TIMEOUT_MS);
     peer.helloTimer = t;
     this.timers.add(t);
@@ -1282,6 +1292,7 @@ export class P2P implements NetControl {
     peer.parts = [];
     peer.partChars = 0;
     peer.partCap = null;
+    peer.unread = null;
   }
 
   // The first characters of an unfinished line name its type, as those of a whole one do (see
@@ -1289,11 +1300,7 @@ export class P2P implements NetControl {
   // answers nothing is a fault then and does not wait in memory up to MAX_LINE_CHARS (PP10).
   // A tx line gets room for the largest transfer: whether it is owed is judged when it ends.
   private partCapOf(peer: Peer): number {
-    let head = '';
-    for (const p of peer.parts) {
-      head += p.slice(0, 32 - head.length);
-      if (head.length >= 32) break;
-    }
+    const head = this.partHead(peer, 32);
     if (head.startsWith('{"type":"tx",')) return MAX_TX_CHARS;
     if (head.startsWith('{"type":"peers",') && peer.peersDue > 0) return MAX_PEERS_CHARS;
     if (head.startsWith('{"type":"blocks",') && this.owesBlocks(peer)) return MAX_LINE_CHARS;
@@ -1302,7 +1309,9 @@ export class P2P implements NetControl {
   }
 
   // PP10. When the waiting input of all peers passes its bound, one that holds a large part of
-  // it is let go: one that was never useful first, and among those the youngest.
+  // it gives way: one that was never useful first, and among those the youngest. Many honest
+  // peers can answer for the same full block at once, so a peer in the middle of a block answer
+  // stays connected: what came of that line is let go and the rest of it is left unread.
   private inputTotal(): void {
     const cap = this.opts.inputTotal ?? MAX_INPUT_TOTAL;
     const large = Math.min(INPUT_LARGE, cap / 2);
@@ -1316,8 +1325,57 @@ export class P2P implements NetControl {
     if (total <= cap || holders.length === 0) return;
     holders.sort((p, q) => Number(p.usefulAt > 0) - Number(q.usefulAt > 0) || q.connectedAt - p.connectedAt);
     const out = holders[0];
+    if (out.partChars > INPUT_LARGE && this.partHead(out, 32).startsWith('{"type":"block",')) return this.leaveUnread(out, total);
     this.part(out, `holds ${out.linesChars + out.partChars} characters of input, ${total} wait for all peers`);
     this.clearInput(out);
+  }
+
+  // The first n characters of the unfinished line.
+  private partHead(peer: Peer, n: number): string {
+    let head = '';
+    for (const p of peer.parts) {
+      head += p.slice(0, n - head.length);
+      if (head.length >= n) break;
+    }
+    return head;
+  }
+
+  // Lets go of an unfinished block answer. Its header names the block, so the node can ask for it
+  // again once the line has ended.
+  private leaveUnread(peer: Peer, total: number): void {
+    const frame = '{"type":"block","hex":"';
+    const head = this.partHead(peer, frame.length + 2 * HEADER_BYTES);
+    let id: string | null = null;
+    try {
+      if (head.startsWith(frame)) id = toHex(blockId(parseHeader(fromHex(head.slice(frame.length)))));
+    } catch (e) {
+      // Bytes that are no header. Anything else is not expected here and is said.
+      if (!(e instanceof ConsensusError)) this.log(`block-unread ${peer.label()} its header does not read: ${logSafe((e as Error)?.message)}`);
+    }
+    this.log(`block-unread ${peer.label()} ${peer.partChars} characters of a block answer are let go, ${total} characters of input wait for all peers`);
+    peer.unread = { chars: peer.partChars, id };
+    peer.parts = [];
+    peer.partChars = 0;
+    peer.partCap = null;
+  }
+
+  // The rest of a block answer that is left unread. Gives back where the next line starts in the
+  // chunk, or -1 when the chunk ends first. The line costs a token and answers one ask, like one
+  // that is read. The block is looked up as one the peer announced: asked for again if still missing.
+  private passUnread(peer: Peer, chunk: string): number {
+    const u = peer.unread!;
+    const nl = chunk.indexOf('\n');
+    u.chars += nl === -1 ? chunk.length : nl;
+    if (u.chars > MAX_LINE_CHARS) {
+      this.drop(peer, 'line over the size cap');
+      return -1;
+    }
+    if (nl === -1) return -1;
+    peer.unread = null;
+    peer.tokens -= 1;
+    if (peer.blocksDue > 0) peer.blocksDue--;
+    if (u.id !== null) peer.blockLooks.push({ type: 'inv', blockIds: [u.id], txIds: [] });
+    return nl + 1;
   }
 
   // Only the new chunk is searched, each line is cut from it once, and the
@@ -1328,6 +1386,10 @@ export class P2P implements NetControl {
   private onData(peer: Peer, chunk: string): void {
     if (peer.socket.destroyed) return;
     let from = 0;
+    if (peer.unread !== null) {
+      from = this.passUnread(peer, chunk);
+      if (from === -1) return;
+    }
     for (;;) {
       const nl = chunk.indexOf('\n', from);
       if (nl === -1) break;
@@ -2044,13 +2106,18 @@ export class P2P implements NetControl {
   }
 
   private damage(key: string, what: string, e: unknown): void {
+    this.loud(key, `STORE-DAMAGED ${what}: ${(e as Error)?.message}. Restore this node's data folder or sync it again.`);
+  }
+
+  // One line a minute for a key.
+  private loud(key: string, line: string): void {
     const now = Date.now();
     const last = this.damageLogged.get(key);
     if (last !== undefined && now - last < 60_000) return;
     this.damageLogged.delete(key);
     this.damageLogged.set(key, now);
     if (this.damageLogged.size > 1024) this.damageLogged.delete(this.damageLogged.keys().next().value!);
-    this.log(`STORE-DAMAGED ${what}: ${(e as Error)?.message}. Restore this node's data folder or sync it again.`);
+    this.log(line);
   }
 
   private onBlocks(peer: Peer, msg: Msg): void {
@@ -3189,15 +3256,18 @@ export class P2P implements NetControl {
   // Runs inside the chain's own event for a transfer it took, so nothing may throw out of it.
   // Gives back the sender's next nonce, 0 when it does not read.
   private releaseGaps(sender: string): number {
+    let read = false;
     try {
       const next = this.chain.pendingNonce(fromHex(sender));
+      read = true;
       const ids: string[] = [];
       for (let n = next; n < next + TX_GAP_RUN; n++) ids.push(...(this.gapKeys.get(`${sender}:${n}`) ?? []));
       for (const id of ids) this.dropGap(id);
       this.retryTxs(ids);
       return next;
     } catch (e) {
-      this.damage(sender, `account ${sender} does not read`, e);
+      if (read) this.loud(`gaps:${sender}`, `RELAY-ERROR the early transfers of ${sender} were not all asked for again: ${logSafe((e as Error)?.message)}. This is not expected, please report it.`);
+      else this.damage(sender, `account ${sender} does not read`, e);
       return 0;
     }
   }

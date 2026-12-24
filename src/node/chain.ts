@@ -564,6 +564,7 @@ export class ChainState extends EventEmitter {
       this.switchMarkerWrite(AUX_SWITCH_MARKER, 'auxSwitchHeight', this.params.auxSwitchHeight),
     ];
     this.checkVersionsFromSwitch();
+    this.setAsideOldSideRows();
     for (const w of writes) w?.();
   }
 
@@ -573,19 +574,49 @@ export class ChainState extends EventEmitter {
   // so the whole stored best chain from that height to the tip is read, not one header: the old
   // node may also have extended a chain that was already past the switch. SQLite compares the
   // first four header bytes itself, so no header is parsed here.
-  // Every stored row is read, best or not: a side row of the old version can become best later,
-  // and switchTo applies a stored block without checking its version again (reader N, finding 7).
+  // Only a row of the best chain stops the start. A healthy launch day folder below the switch can
+  // hold a side branch that reaches it (setAsideOldSideRows, fault SIDE_PAST_S).
   private checkVersionsFromSwitch(): void {
     const S = this.params.auxSwitchHeight;
     if (S === null) return;
-    const v = (n: number) => new Writer().u32(n).finish();
-    const row = this.store.db
-      .prepare('SELECT height AS h FROM blocks WHERE height >= ? AND substr(header, 1, 4) NOT IN (?, ?) ORDER BY height LIMIT 1')
-      .get(S, v(soloVersion(this.params)), v(auxVersion(this.params))) as { h: number } | undefined;
+    const row = this.store.oldVersionRows(S, [soloVersion(this.params), auxVersion(this.params)], 'best')[0];
     if (row === undefined) return;
     throw new Error(
-      `This data folder holds a block of the old version at height ${Number(row.h)}, at or above auxSwitchHeight ${S}. ` +
+      `This data folder holds a block of the old version at height ${row.height}, at or above auxSwitchHeight ${S}. ` +
         `A node that knows no merged mining switch ran on it. ${FRESH_FOLDER}`,
+    );
+  }
+
+  // Fault SIDE_PAST_S (2026-12-24). A launch day node stores a lighter side branch past the switch
+  // height like any other. Its blocks from auxSwitchHeight on have the old version, so no rule set
+  // of this node can ever take them. But switchTo applies a stored block without checking its
+  // version again (reader N, finding 7), so they must not stay valid here.
+  // They are marked invalid, not removed. A marked row keeps saying no: the block sent again is
+  // refused at once and a block on top of it gets bad-parent. With the row gone, a block on top of it
+  // would be one with no known parent, and the node would wait for that parent and ask peers for it.
+  // Stored rows are never deleted anywhere else either, and one status change per row is safe in a
+  // crash. blockById does not hand these blocks out. Rows that are marked already are not looked at,
+  // so a second start changes nothing and logs nothing.
+  private setAsideOldSideRows(): void {
+    const S = this.params.auxSwitchHeight;
+    if (S === null) return;
+    const rows = this.store.oldVersionRows(S, [soloVersion(this.params), auxVersion(this.params)], 'valid side');
+    if (rows.length === 0) return;
+    // Whatever stands on such a block is at or above S too and is no better.
+    const queue = rows.map((r) => r.id);
+    const done = new Set<string>();
+    this.store.atomic(() => {
+      for (let id = queue.pop(); id !== undefined; id = queue.pop()) {
+        const key = toHex(id);
+        if (done.has(key)) continue;
+        done.add(key);
+        this.store.setStatus(id, STATUS_INVALID);
+        for (const child of this.store.children(id)) if (child.status !== STATUS_INVALID) queue.push(child.id);
+      }
+    });
+    this.log(
+      `old-side-blocks set aside ${done.size} stored side blocks at or above auxSwitchHeight ${S}. ` +
+        'A node of the old version stored them and the rules from that height on do not allow them. The best chain holds none of them.',
     );
   }
 
@@ -656,10 +687,12 @@ export class ChainState extends EventEmitter {
     return id ? this.loadBlock(id) : undefined;
   }
 
-  // Undefined for an unknown block and for a block whose transactions were pruned.
+  // Undefined for an unknown block and for a block whose transactions were pruned. Also for a block
+  // of the old version at or above auxSwitchHeight (setAsideOldSideRows), so no peer gets one from here.
   blockById(id: Bytes): { block: Block; height: number; onBestChain: boolean } | undefined {
     const e = this.entry(id);
     if (!e) return undefined;
+    if (e.header.version === 1 && auxEraAt(this.params, e.header.height)) return undefined;
     const block = this.loadBlock(id);
     return block ? { block, height: e.header.height, onBestChain: this.onBest(e) } : undefined;
   }

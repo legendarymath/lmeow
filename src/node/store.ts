@@ -431,6 +431,25 @@ export class Store {
     return r ? { header: r.header as Bytes, aux: (r.aux as Bytes | null) ?? null, auxsum: (r.auxsum as Bytes | null) ?? null } : undefined;
   }
 
+  // The blocks at this height or above whose version is none of these, lowest first. 'best': those on
+  // the best chain, the lowest only. 'valid side': those off the best chain that are not marked
+  // invalid. SQLite compares the first four header bytes, so no header is parsed.
+  oldVersionRows(from: number, versions: [number, number], which: 'best' | 'valid side'): { id: Bytes; height: number }[] {
+    const le = (n: number) => {
+      const b = new Uint8Array(4);
+      new DataView(b.buffer).setUint32(0, n, true);
+      return b;
+    };
+    const on = 'EXISTS (SELECT 1 FROM best WHERE best.height = blocks.height AND best.id = blocks.id)';
+    return this.db
+      .prepare(
+        'SELECT id, height FROM blocks WHERE height >= ? AND substr(header, 1, 4) NOT IN (?, ?) AND ' +
+          (which === 'best' ? `${on} ORDER BY height LIMIT 1` : `status = ${STATUS_VALID} AND NOT ${on} ORDER BY height`),
+      )
+      .all(from, le(versions[0]), le(versions[1]))
+      .map((r) => ({ id: r.id as Bytes, height: Number(r.height) }));
+  }
+
   // Why the folder itself could not be locked beside node.lock, or null (DataDirLock.nameProblem).
   lockProblem(): string | null {
     return this.lock?.nameProblem ?? null;
