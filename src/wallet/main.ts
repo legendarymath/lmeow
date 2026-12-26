@@ -13,12 +13,22 @@ import { UI_PORT, startUiServer } from './server.ts';
 import { doorVaultFor } from './door-note.ts';
 import { buildSettings, chooseNetwork, chooseNode, dataHome, holdWindow, makeDataHome, readSettings, realScreen, runDesktop } from './desktop.ts';
 import { installSelf } from './install.ts';
+import { checkOutsideBundle, makePrivate } from './mac-files.ts';
+import { earlyNoticeHome, failureText } from './mac-notice.ts';
+import { startOnItsOwn, withoutFinderArgs } from './mac-start.ts';
+import { readStart } from './start-link.ts';
+import { latestUrl } from './update.ts';
 import { DOOR_VAULT_CHECKED, DOOR_WALLET_LINE, SLOW_SIGNING_NOTE, TWO_KEYS_NOTE, UnclearSendError, describeError, planSend, sendContext, sendNow, submitSigned, walletParams, wipeKey } from './wallet.ts';
 
 const PACKED = isSea();
+const ARGV = process.platform === 'darwin' ? withoutFinderArgs(process.argv.slice(2), PACKED) : process.argv.slice(2);
+// With a pay link among them no other argument counts (start-link.ts).
+const START = readStart(ARGV, PACKED);
+// A double click, or a start from a pay link.
+const PLAIN = PACKED && START.args.length === 0;
 // The packed program has no black window to print to. A plain start tells the person in a window of its own.
-let windowed = PACKED && process.argv.length === 2;
-let noticeHome = join(tmpdir(), 'lmeow-wallet');
+let windowed = PLAIN;
+let noticeHome = process.platform === 'darwin' ? earlyNoticeHome(process.env) : join(tmpdir(), 'lmeow-wallet');
 const RUN = PACKED ? basename(process.execPath) : 'node src/wallet/main.ts';
 const WALLET_DEFAULT = PACKED ? 'in your LMEOW data folder' : 'in this folder';
 
@@ -253,7 +263,7 @@ async function cmdHistory(params: Params, client: NodeClient, file: string): Pro
 }
 
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
+  const argv = START.args;
   const noOpen = PACKED && argv.includes('--no-open');
   const a = parseArgs(PACKED ? argv.filter((x) => x !== '--no-open') : argv);
   windowed = PACKED && !a.command && !noOpen && !a.flags.help;
@@ -261,18 +271,33 @@ async function main(): Promise<void> {
     console.log(USAGE);
     return;
   }
+  if (windowed && startOnItsOwn(process.platform, process.env, process.execPath, ARGV)) return;
   let params: Params;
   let file: string;
   let nodeUrl: string;
   let home = '';
+  let buildNumber: number | undefined;
   if (PACKED) {
     home = resolve(dataHome(process.platform, process.env, homedir()));
+    checkOutsideBundle(process.platform, process.execPath, home);
     makeDataHome(home);
+    // A double click or a pay link starts the wallet in a folder that the opener chose. The wallet reads nothing from
+    // that folder, and the programs it starts (the window, reg.exe, the shortcut maker) must not begin there either.
+    if (PLAIN) {
+      try {
+        process.chdir(home);
+      } catch {
+        // The wallet works from any folder.
+      }
+    }
+    makePrivate(process.platform, home);
     noticeHome = home;
     const build = buildSettings();
+    buildNumber = build.build;
     const settings = readSettings(home);
     params = walletParams(chooseNetwork(a.flags, settings, build));
     file = resolve(a.flags.wallet ?? join(home, `lmeow-wallet-${params.name}.json`));
+    checkOutsideBundle(process.platform, process.execPath, file);
     nodeUrl = chooseNode(params.name, params.rpcPort, a.flags, settings, build);
   } else {
     params = walletParams(a.flags.network ?? 'regtest');
@@ -282,10 +307,10 @@ async function main(): Promise<void> {
   const doorVault = doorVaultFor(params, a.flags['door-vault']);
   const client = new NodeClient(nodeUrl);
   if (!a.command) {
-    const started = await runDesktop({ params, walletFile: file, nodeUrl, home, doorVault: a.flags['door-vault'], open: !noOpen });
+    const started = await runDesktop({ params, walletFile: file, nodeUrl, home, doorVault: a.flags['door-vault'], open: !noOpen, build: buildNumber, latestUrl: latestUrl(process.platform), payOffer: START.offer ?? undefined });
     // The first plain start puts the wallet in the Programs folder and makes its shortcuts.
     // It waits a moment so the window comes up first.
-    if (started && !noOpen) setTimeout(() => void installSelf(process.execPath, process.platform, process.env), 1500).unref();
+    if (started && !noOpen) setTimeout(() => void installSelf(process.execPath, process.platform, process.env, { build: buildNumber, tell: (text) => realScreen(home).notice(text) }), 1500).unref();
     return;
   }
 
@@ -327,7 +352,7 @@ main()
   .catch(async (e) => {
     console.error(describeError(e));
     process.exitCode = 1;
-    if (windowed) realScreen(noticeHome).notice(describeError(e));
-    if (PACKED && process.argv.length === 2) await holdWindow();
+    if (windowed) realScreen(noticeHome).notice(process.platform === 'darwin' ? failureText(e) : describeError(e));
+    if (PLAIN) await holdWindow();
     stopInput();
   });

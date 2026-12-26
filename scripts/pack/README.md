@@ -26,7 +26,7 @@ The blob is built with `execArgvExtension` set to `none`. Then the packed progra
 
 With no command, as after a double click, it starts the wallet page on `http://127.0.0.1:9339` and shows it in a window of its own. The window is drawn by Edge, Chrome or Brave, whichever is on the computer, with `--app` and a browser profile of its own in the data folder under `window` (`src/wallet/appwindow.ts`). That profile has no extensions and is told never to save passwords. With none of those browsers, or when the window does not come up within 20 seconds, the default browser shows the page.
 
-The first start on Windows also copies the program to `%LOCALAPPDATA%\Programs\LMEOW Wallet\LMEOW Wallet.exe` and makes a shortcut named LMEOW Wallet on the desktop and in the Start menu (`src/wallet/install.ts`). The copy is written as a new file, so it does not carry the mark Windows puts on downloads. A newer download that is started later replaces the copy and leaves the shortcuts alone. `LMEOW_WALLET_INSTALL_DIR` and `LMEOW_WALLET_SHORTCUT_DIR` name other folders, which the tests use.
+The first start on Windows also copies the program to `%LOCALAPPDATA%\Programs\LMEOW Wallet\LMEOW Wallet.exe` and makes a shortcut named LMEOW Wallet on the desktop and in the Start menu (`src/wallet/install.ts`). The copy is written as a new file, so it does not carry the mark Windows puts on downloads. A newer download that is started later replaces the copy and leaves the shortcuts alone. The new file is written beside the old one and then takes its name in one step. While Windows refuses that because the old program runs, the old copy stays whole and the wallet tries again every two seconds. The copy is marked read only, because the first wallets would otherwise put themselves back when their old download is opened again. `build.json` beside the copy notes its build number, so an older download never replaces a newer copy. `LMEOW_WALLET_INSTALL_DIR` and `LMEOW_WALLET_SHORTCUT_DIR` name other folders, which the tests use.
 
 The wallet page holds one request open while it is shown (`/api/alive`). When the last page is gone for four seconds, the program ends. So closing the window stops the wallet.
 
@@ -44,7 +44,15 @@ The network and node come from `build.json` here. A `settings.json` in the data 
 
 The page's address carries the session key, so it is never put on a command line. The program writes a small page into the data folder that sends the browser on, and opens that file. The file is removed when the wallet page first asks with the right key, and after one minute at the latest. `--no-open` opens nothing and prints the address instead.
 
-If the wallet already runs, a second start asks it to show its window again (`POST /reopen`, which only another program on the computer may send, never a web page) and ends. If something else holds the port, the start says so in a small window.
+If the wallet already runs, a second start asks it to show its window again (`POST /reopen`, which only another program on the computer may send, never a web page) and ends. That holds when the running wallet has the same build or a newer one. If something else holds the port, the start says so in a small window.
+
+## Builds and updates
+
+`build` in `build.json` is the number of this build. Raise it by one for every wallet that is published. The wallet page shows it at the bottom, and Windows shows it as the last part of the file version. Wallets from before 2026-12-25 have no number and count as older than every number.
+
+A start that finds an older wallet on the port takes its place (`takeOver` in `src/wallet/desktop.ts`). It reads the build from `GET /build`. A wallet with a number is asked to end with `POST /quit`. It says no while it signs or saves something. A wallet without a number cannot be asked, so a window asks the person to close it, and the new wallet opens in that window when the port is free. The wallet file is not touched by any of this.
+
+The update notice reads `https://download.lmeow.org/latest-windows.txt` at the start and every 12 hours (`src/wallet/update.ts`). The file holds one number and a line end, such as `3`. When the number is higher than the wallet's own, the page shows one line with a button that opens the download page in the person's browser. Anything else in the file, or no file, means no notice. Put the new number there only after the new program can be downloaded.
 
 ## Tests
 

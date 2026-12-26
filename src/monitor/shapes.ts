@@ -1,3 +1,5 @@
+import { HASH_BYTES, MAX_AUXPOW_BYTES, MERGED_MINING_MARK, PARENT_HEADER_BYTES } from '../core/index.ts';
+
 // Readers for the node's JSON (spec section 7). The node is written in parallel,
 // so these accept the small variations its contract leaves open (a block as flat
 // header fields or under "header", a tx under "tx" or flat) and reject anything
@@ -29,6 +31,23 @@ export interface BlockInfo {
   size: number | null;
   txIds: string[];
   txs: Record<string, unknown>[] | null;
+  // The header's version when it is a whole number, else null.
+  version: number | null;
+  // The size only when the node sent it as a whole JSON number of 0 or more, else null. The size above
+  // also reads text, and version 1 pages keep using it so they stay as they were.
+  strictSize: number | null;
+  // The node's summary of a merged mining proof, or null when it sent none. A field that
+  // fails its check is null, so one bad value never hides the others.
+  auxpow: AuxInfo | null;
+}
+
+export interface AuxInfo {
+  parentHash: string | null;
+  parentVersion: number | null;
+  bytes: number | null;
+  // Both null unless the slot lies inside a tree whose size is a power of two.
+  treeSize: number | null;
+  chainIndex: number | null;
 }
 
 export interface TxInfo {
@@ -149,6 +168,48 @@ export function readBlock(v: unknown): BlockInfo {
     size: optNum(o.size),
     txIds,
     txs,
+    version: Number.isSafeInteger(h.version ?? o.version) ? ((h.version ?? o.version) as number) : null,
+    strictSize: wholeIn(o.size, 0, Number.MAX_SAFE_INTEGER),
+    auxpow: readAux(o.auxpow),
+  };
+}
+
+// Only JSON numbers count, never text that looks like one. Number.isSafeInteger refuses every non number.
+function wholeIn(v: unknown, lo: number, hi: number): number | null {
+  return Number.isSafeInteger(v) && (v as number) >= lo && (v as number) <= hi ? (v as number) : null;
+}
+
+// The fewest bytes a proof with a chain tree of treeSize slots can have, by what src/core/auxpow.ts requires.
+// The parent coinbase: version 4, one input (count 1, prevout 36, script length 1, sequence 4), whose script
+// holds at least the mark, the root and the tree size and nonce (4 each), then an output count of 1 byte
+// (no output is needed) and locktime 4. Then the parent block hash, an empty coinbase branch (count 1,
+// index 4), the chain branch (count 1, one hash per level, index 4) and the parent header.
+export function minProofBytes(treeSize: number): number {
+  const script = MERGED_MINING_MARK.length + HASH_BYTES + 4 + 4;
+  const coinbase = 4 + 1 + 36 + 1 + script + 4 + 1 + 4;
+  return coinbase + HASH_BYTES + (1 + 4) + (1 + HASH_BYTES * Math.log2(treeSize) + 4) + PARENT_HEADER_BYTES;
+}
+
+// A node from before merged mining sends no auxpow field. That reads as null, the same as a block mined alone.
+// Anything else that is not an object reads as a proof with no readable field.
+export function readAux(v: unknown): AuxInfo | null {
+  if (v === null || v === undefined) return null;
+  const o = v as Obj;
+  const tree = wholeIn(o.treeSize, 1, 2 ** 30);
+  let slot = tree !== null && (tree & (tree - 1)) === 0 ? wholeIn(o.chainIndex, 0, tree - 1) : null;
+  let bytes = wholeIn(o.bytes, 1, MAX_AUXPOW_BYTES);
+  // A proof too small to be any proof, or too small for the tree it claims, cannot be true. Then the
+  // proof size is not shown, and neither is the tree it claims.
+  if (bytes !== null && bytes < minProofBytes(slot !== null ? (tree as number) : 1)) {
+    bytes = null;
+    slot = null;
+  }
+  return {
+    parentHash: typeof o.parentHash === 'string' && /^[0-9a-fA-F]{64}$/.test(o.parentHash) ? o.parentHash.toLowerCase() : null,
+    parentVersion: wholeIn(o.parentVersion, 0, 0xffffffff),
+    bytes,
+    treeSize: slot === null ? null : tree,
+    chainIndex: slot,
   };
 }
 

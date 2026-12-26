@@ -9,9 +9,13 @@
 //    name. There is no fallback.
 // 2. The right generator existed and another one was called. Coldcard, 2026:
 //    a software generator with the same name took the place of the hardware
-//    one, and nothing failed for five years. Here two entry points are read
-//    and mixed, and the program stops when one of them looks stuck or when
-//    the crypto object was replaced.
+//    one, and nothing failed for five years. Here two functions are read and
+//    mixed, crypto.randomBytes and webcrypto.getRandomValues. They are two
+//    doors to one generator inside Node, not two generators. Reading both
+//    catches a JavaScript function that was replaced by other code. It does
+//    not catch a fault deep in the system, because both would carry it. The
+//    program also stops when one of them looks stuck or when the crypto
+//    object was replaced.
 // 3. One machine state was copied, for example a cloned virtual machine. Here
 //    the time, the process number and what the user types are mixed in. They
 //    add to the system's randomness and never replace it.

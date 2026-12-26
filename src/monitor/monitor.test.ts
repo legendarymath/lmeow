@@ -1,20 +1,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import vm from 'node:vm';
 import type { AddressInfo } from 'node:net';
 import { buildConfig, readSiteUrl } from './config.ts';
 import { AlertStore } from './alerts.ts';
 import type { AlertRecord } from './alerts.ts';
 import { Watcher } from './watcher.ts';
 import { createMonitorServer } from './server.ts';
-import { FakeNode, T0, fakeAddress, makeBlock, randHex } from './testing/fakeNode.ts';
+import { FakeNode, T0, fakeAddress, fixedChain, makeBlock, randHex } from './testing/fakeNode.ts';
 import type { FakeBlock } from './testing/fakeNode.ts';
-import { everydayKeyHash, encodeAddress, signKnownKeyTransfer, signTransfer, txSize, txToJson, walletKeyFromSeed } from '../core/index.ts';
+import { HEADER_BYTES, MAX_AUXPOW_BYTES, MERGED_MINING_MARK, auxLeafOfBlockId, auxVersion, blockSize, checkAuxPow, climb, expectedIndex, everydayKeyHash, encodeAddress, getParams, soloVersion, signKnownKeyTransfer, signTransfer, txSize, txToJson, walletKeyFromSeed } from '../core/index.ts';
 import type { BackupReleaseTx, BackupTransferTx } from '../core/index.ts';
-import { memoView, readPaging, txBytes } from './explorer.ts';
-import { fmtWhen } from './html.ts';
+import { explorerPage, memoView, readPaging, txBytes } from './explorer.ts';
+import { minProofBytes, readAux, readBlock } from './shapes.ts';
+import { buildAuxProof } from '../core/testing/auxbuild.ts';
+import { fmtInt, fmtWhen } from './html.ts';
 import { BoundedCache, mapLimit } from './cache.ts';
 
 interface Harness {
@@ -487,6 +491,61 @@ async function get(base: string, path: string): Promise<{ status: number; body: 
   const res = await fetch(base + path, { redirect: 'manual' });
   return { status: res.status, body: await res.text(), location: res.headers.get('location') };
 }
+
+test('the explorer asks the node next to it, also while a far node with a limited doorway is one block ahead', async () => {
+  const h = await setup();
+  const server = createMonitorServer(h.watcher);
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const params = h.watcher.cfg.params;
+    const alice = fakeAddress(params);
+    const bob = fakeAddress(params);
+    const [near, far] = h.nodes;
+    far.limited = true;
+    await h.mine(5);
+    const transfer = { id: randHex(), version: 1, type: 0, nonce: 0, from: alice, to: bob, amount: '100000000', fee: '1000000', memo: '' };
+    const prev = near.tip();
+    const b = makeBlock(prev, prev.timestamp + 2, [transfer]);
+    for (const n of h.nodes) {
+      n.blocks.push(b);
+      n.accounts.set(bob, { balance: 100_000_000n, nonce: 0 });
+    }
+    // The far node hears of the next block first, so it becomes the node with the highest block.
+    const next = makeBlock(b, b.timestamp + 2);
+    far.blocks.push(next);
+    h.clock.t = next.timestamp + 1;
+    await h.watcher.tick();
+    assert.equal(h.watcher.primary()?.name, 'node B');
+    assert.equal(h.watcher.explorerNode()?.name, 'node A');
+    near.blocks.push(next);
+    await h.watcher.tick();
+    assert.equal(h.watcher.primary()?.name, 'node B', 'the primary stays with the far node while it is not behind');
+
+    const txPage = await get(base, `/explorer/tx/${transfer.id}`);
+    assert.equal(txPage.status, 200);
+    assert.match(txPage.body, /<h1>Transfer<\/h1>/);
+    const addr = await get(base, `/explorer/address/${bob}`);
+    assert.equal(addr.status, 200);
+    assert.match(addr.body, /1 LMEOW/);
+    assert.equal((await get(base, `/explorer/search?q=${transfer.id}`)).location, `/explorer/tx/${transfer.id}`);
+    assert.equal((await get(base, `/explorer/block/${b.height}`)).status, 200);
+
+    // Three blocks behind, the near node is left and the explorer follows the best node again.
+    for (let i = 0; i < 3; i++) far.blocks.push(makeBlock(far.tip(), far.tip().timestamp + 2));
+    h.clock.t = far.tip().timestamp + 1;
+    await h.watcher.tick();
+    assert.equal(h.watcher.explorerNode()?.name, 'node B');
+    // With the near node down the explorer uses what is left.
+    for (const n of h.nodes) while (n.blocks.length > near.blocks.length) n.blocks.pop();
+    near.down = true;
+    await h.watcher.tick();
+    assert.equal(h.watcher.explorerNode()?.name, 'node B');
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    await h.close();
+  }
+});
 
 test('status and explorer routes serve the scripted data', async () => {
   const h = await setup();
@@ -1041,5 +1100,661 @@ test('static files carry a version and are cached long only under it', async () 
     assert.doesNotMatch(page.body, / style="| on[a-z]+="|<script>/);
   } finally {
     await s.stop();
+  }
+});
+
+// Merged mining on the explorer. testing/v1Pages.golden.json was written by the explorer as it stood
+// before merged mining, for the blocks of fixedChain, with the clock and tip below.
+const GOLDEN = JSON.parse(readFileSync(new URL('./testing/v1Pages.golden.json', import.meta.url), 'utf8')) as Record<string, unknown>;
+const GOLDEN_PAGES: [string, string][] = [
+  ['/explorer/block/3', ''],
+  ['/explorer/block/0', ''],
+  ['/explorer/block/' + 'd0'.repeat(32), ''],
+  ['/explorer', 'per=10'],
+  ['/explorer', 'per=10&fragment=1'],
+];
+const PARENT = '9b'.repeat(16) + '07'.repeat(16);
+const GOOD_AUX = { parentHash: PARENT, parentVersion: 0x20000000, coinbaseBytes: 231, treeSize: 8, chainIndex: 5, bytes: 1234 };
+// Regtest with a switch height. With S = 1 every block of fixedChain but genesis is at or above it.
+const atS = (S: number | null) => ({ ...getParams('regtest'), auxSwitchHeight: S });
+const SWITCHED = atS(1);
+type Pager = (path: string, q?: string) => Promise<{ status: number; title: string; body: string }>;
+
+async function withFixedChain<T>(change: (blocks: FakeBlock[], node: FakeNode) => void, run: (page: Pager) => Promise<T>, params = SWITCHED): Promise<T> {
+  const node = await new FakeNode(params).start();
+  try {
+    node.blocks.push(...fixedChain(params));
+    change(node.blocks, node);
+    const ctx = { params, nodeUrl: node.url, nodeName: 'node A', tipHeight: 3, now: T0 + 600, timeoutMs: 2000, cache: null, summary: null };
+    return await run(async (path, q = '') => JSON.parse(JSON.stringify(await explorerPage(ctx, path, new URLSearchParams(q)))));
+  } finally {
+    await node.stop();
+  }
+}
+
+// The value cell of one row of a block page, or null when the page has no such row.
+function row(body: string, dt: string): string | null {
+  const m = body.match(new RegExp(`<div><dt>${dt}</dt><dd[^>]*>(.*?)</dd></div>`));
+  return m ? m[1] : null;
+}
+
+const PROOF_ROWS = ['Parent block', 'Parent version', 'Proof size', 'Tree slot'];
+
+// The page of a block whose answer the explorer cannot stand behind.
+function assertUnreadable(body: string, what: string): void {
+  assert.equal(row(body, 'Mining'), 'not readable', what);
+  assert.equal(row(body, 'Size'), 'not readable', what);
+  for (const dt of PROOF_ROWS) assert.equal(row(body, dt), null, `${what}: no ${dt} row`);
+  assert.doesNotMatch(body, /Merge mined|Mined alone/, what);
+}
+
+test('version 1 blocks: the block pages and the block list are byte for byte what they were before merged mining', async () => {
+  const shapes: [string, (blocks: FakeBlock[], node: FakeNode) => void][] = [
+    ['a node that sends auxpow null', () => {}],
+    ['a node from before merged mining, with no auxpow field', (_b, n) => (n.oldShape = true)],
+    ['a node that sends a proof for a version 1 block', (blocks) => blocks.forEach((b) => (b.auxpow = GOOD_AUX))],
+    ['a node that sends the size as text', (blocks) => blocks.forEach((b) => (b.size = '176'))],
+  ];
+  for (const S of [null, 100]) {
+    for (const [what, change] of shapes) {
+      await withFixedChain(
+        change,
+        async (page) => {
+          for (const [path, q] of GOLDEN_PAGES) assert.deepEqual(await page(path, q), GOLDEN[`${path}?${q}`], `S ${S}, ${what}: ${path}?${q}`);
+        },
+        atS(S),
+      );
+    }
+  }
+});
+
+test('below the switch height, and with no switch height as on main today, any version gives today\'s page', async () => {
+  const p = SWITCHED;
+  const versions: unknown[] = [auxVersion(p), soloVersion(p), 0x004e0101, 0x004d0100, '1'];
+  for (const S of [null, 4, 100]) {
+    for (const version of versions) {
+      await withFixedChain(
+        (blocks) => blocks.forEach((b, i) => i > 0 && Object.assign(b, { version, auxpow: GOOD_AUX })),
+        async (page) => {
+          for (const [path, q] of GOLDEN_PAGES) assert.deepEqual(await page(path, q), GOLDEN[`${path}?${q}`], `S ${S}, version ${String(version)}: ${path}?${q}`);
+        },
+        atS(S),
+      );
+    }
+  }
+  // The other side of S. With S = 3 block 3 is merge mined and block 2, one below, is today's page.
+  const today = await withFixedChain((blocks) => Object.assign(blocks[2], { version: auxVersion(p), auxpow: GOOD_AUX }), async (page) => (await page('/explorer/block/2')).body, atS(null));
+  await withFixedChain(
+    (blocks) => {
+      Object.assign(blocks[3], { version: auxVersion(p), size: 9000, auxpow: GOOD_AUX });
+      Object.assign(blocks[2], { version: auxVersion(p), auxpow: GOOD_AUX });
+    },
+    async (page) => {
+      assert.match(row((await page('/explorer/block/3')).body, 'Mining') ?? '', /^Merge mined/);
+      assert.equal((await page('/explorer/block/2')).body, today);
+      const list = (await page('/explorer', 'per=10')).body;
+      assert.match(list, /<tr data-height="3" class="merged">/);
+      assert.match(list, /<tr data-height="2"><td/);
+    },
+    atS(3),
+  );
+});
+
+test('merge mined and mined alone blocks show how they were mined, with every value checked', async () => {
+  await withFixedChain(
+    (blocks) => {
+      Object.assign(blocks[3], { version: auxVersion(SWITCHED), size: 9000, auxpow: GOOD_AUX });
+      Object.assign(blocks[2], { version: soloVersion(SWITCHED), size: 1500, auxpow: null });
+    },
+    async (page) => {
+      const merged = (await page('/explorer/block/3')).body;
+      assert.equal(row(merged, 'Mining'), 'Merge mined<small>Found by a pool that mines another chain. The work is in the parent block below.</small>');
+      assert.equal(row(merged, 'Parent block'), `<span class="mono">${PARENT}</span><small>A block of the pool's other chain. The proof does not say which chain that is.</small>`);
+      assert.equal(row(merged, 'Parent version'), '0x20000000');
+      assert.equal(row(merged, 'Proof size'), '1,234 bytes');
+      assert.equal(row(merged, 'Tree slot'), 'Slot 5 in a tree of 8<small>Slots count from 0.</small>');
+      // The body alone: 9,000 less the 172 byte header, the 4 byte length and the proof.
+      assert.equal(row(merged, 'Size'), '7,590 of 4,000,000 bytes allowed<small>9,000 bytes with the header and the proof.</small>');
+      assert.equal(merged.split(PARENT).length, 2, 'the parent hash shows once');
+      assert.doesNotMatch(merged, new RegExp(`href="[^"]*${PARENT}`), 'the parent hash is never a link');
+      assert.doesNotMatch(merged, /Mined alone|not readable/);
+      assert.match(merged, /Reserve release/, 'the transactions are still listed');
+
+      const alone = (await page('/explorer/block/2')).body;
+      assert.equal(row(alone, 'Mining'), "Mined alone<small>The work is in this block's own header.</small>");
+      assert.equal(row(alone, 'Size'), '1,328 of 4,000,000 bytes allowed<small>1,500 bytes with the header.</small>');
+      assert.doesNotMatch(alone, /Merge mined|Parent block|Parent version|Proof size|Tree slot/);
+
+      const list = (await page('/explorer', 'per=10')).body;
+      assert.match(list, /<tr data-height="3" class="merged"><td class="num" title="Merge mined"><a href="\/explorer\/block\/3">3<\/a><span class="visually-hidden">, merge mined<\/span><\/td>/);
+      assert.match(list, /<tr data-height="2"><td class="num"><a href="\/explorer\/block\/2">2<\/a><\/td>/, 'a block mined alone has no mark');
+      assert.equal((list.match(/class="merged"/g) ?? []).length, 1);
+      assert.match(list, /Blocks 3 to 0\. A bar at the left marks a merge mined block\.<\/p>/);
+      const frag = (await page('/explorer', 'per=10&fragment=1')).body;
+      assert.match(frag, /id="ex-pager"[^]*A bar at the left marks a merge mined block\./, 'the note sits in the part the page refreshes');
+
+      for (const body of [merged, alone, list]) {
+        assert.doesNotMatch(visibleText(body), /[\u2013\u2014;!]/);
+        assert.doesNotMatch(body, / style=|<script/);
+      }
+    },
+  );
+  // The top and bottom of the parent version range, a tree of one slot, and an upper case hash.
+  await withFixedChain(
+    (blocks) => Object.assign(blocks[3], { version: auxVersion(SWITCHED), auxpow: { ...GOOD_AUX, parentVersion: 0xffffffff, treeSize: 1, chainIndex: 0 } }),
+    async (page) => {
+      const body = (await page('/explorer/block/3')).body;
+      assert.equal(row(body, 'Parent version'), '0xffffffff');
+      assert.equal(row(body, 'Tree slot'), 'Slot 0 in a tree of 1<small>Slots count from 0.</small>');
+    },
+  );
+  await withFixedChain(
+    (blocks) => Object.assign(blocks[3], { version: auxVersion(SWITCHED), auxpow: { ...GOOD_AUX, parentVersion: 0, parentHash: PARENT.toUpperCase() } }),
+    async (page) => {
+      const body = (await page('/explorer/block/3')).body;
+      assert.equal(row(body, 'Parent version'), '0x00000000');
+      assert.match(row(body, 'Parent block') ?? '', new RegExp(`^<span class="mono">${PARENT}</span>`));
+    },
+  );
+});
+
+test('at or above the switch height a version the explorer does not know, or an answer that contradicts itself, reads not readable', async () => {
+  const p = SWITCHED;
+  const cases: [string, Partial<FakeBlock>][] = [
+    ...[0x004e0101, 0x004d0201, 0x004d0100, 0x004d0103, 1, String(auxVersion(p)), null].map((version): [string, Partial<FakeBlock>] => [`version ${String(version)}`, { version, auxpow: GOOD_AUX }]),
+    ['mined alone with a proof', { version: soloVersion(p), auxpow: GOOD_AUX }],
+    ['mined alone with a proof that is text', { version: soloVersion(p), auxpow: '<b>x</b>' }],
+    ['merge mined with auxpow null', { version: auxVersion(p), auxpow: null }],
+    ['merge mined with a proof that is not an object', { version: auxVersion(p), auxpow: '<img src=x onerror=alert(1)>' }],
+    ['merge mined with an empty proof', { version: auxVersion(p), auxpow: {} }],
+  ];
+  for (const S of [1, 3]) {
+    for (const [what, change] of cases) {
+      await withFixedChain(
+        (blocks) => Object.assign(blocks[3], { size: 9000, ...change }),
+        async (page) => {
+          const r = await page('/explorer/block/3');
+          assert.equal(r.status, 200);
+          assertUnreadable(r.body, `S ${S}, ${what}`);
+          assert.doesNotMatch(r.body, /<img|<b>x/);
+          assert.doesNotMatch((await page('/explorer', 'per=10')).body, /class="merged"|A bar at the left/, what);
+        },
+        atS(S),
+      );
+    }
+  }
+});
+
+test('a node that sends no auxpow field: a merge mined block reads not readable and a missing field reads like null', async () => {
+  const pages = async (oldShape: boolean) =>
+    withFixedChain(
+      (blocks, node) => {
+        node.oldShape = oldShape;
+        Object.assign(blocks[3], { version: auxVersion(SWITCHED), size: 9000 });
+        Object.assign(blocks[2], { version: soloVersion(SWITCHED) });
+      },
+      async (page) => [(await page('/explorer/block/3')).body, (await page('/explorer/block/2')).body, (await page('/explorer', 'per=10')).body],
+    );
+  const [merged, alone, list] = await pages(true);
+  assertUnreadable(merged, 'no field');
+  assert.match(row(alone, 'Mining') ?? '', /^Mined alone/);
+  assert.equal(row(alone, 'Size'), '4 of 4,000,000 bytes allowed<small>176 bytes with the header.</small>');
+  assert.doesNotMatch(list, /class="merged"/);
+  assert.deepEqual(await pages(false), [merged, alone, list], 'auxpow null gives the same pages as no field');
+});
+
+test('from the switch height the size row counts the body alone against the limit, and a size that cannot be true reads not readable', async () => {
+  const p = SWITCHED;
+  const max = p.maxBlockBodyBytes;
+  // The same body gives the same first number for both kinds, with sizes made by the core's own blockSize.
+  const header = (version: number) => ({ version, height: 3, prevId: new Uint8Array(32), txRoot: new Uint8Array(32), timestamp: T0, difficulty: 1n, miner: new Uint8Array(32), extra: new Uint8Array(32), nonce: 0n });
+  const proof = new Uint8Array(500);
+  const mergedSize = blockSize({ header: header(auxVersion(p)), txs: [], auxpow: proof });
+  const aloneSize = blockSize({ header: header(soloVersion(p)), txs: [] });
+  await withFixedChain(
+    (blocks) => {
+      Object.assign(blocks[3], { version: auxVersion(p), size: mergedSize, auxpow: { ...GOOD_AUX, bytes: proof.length } });
+      Object.assign(blocks[2], { version: soloVersion(p), size: aloneSize });
+    },
+    async (page) => {
+      const m = row((await page('/explorer/block/3')).body, 'Size') ?? '';
+      const a = row((await page('/explorer/block/2')).body, 'Size') ?? '';
+      assert.equal(m.split(' ')[0], a.split(' ')[0], `the same body gives the same first number: ${m} against ${a}`);
+      assert.equal(a.split(' ')[0], String(aloneSize - HEADER_BYTES));
+    },
+  );
+  const fullMerged = HEADER_BYTES + 4 + 1234 + max;
+  const cases: [string, Partial<FakeBlock>, string, string | null][] = [
+    ['a full block mined alone', { version: soloVersion(p), size: HEADER_BYTES + max, auxpow: null }, '4,000,000 of 4,000,000 bytes allowed<small>4,000,172 bytes with the header.</small>', null],
+    ['a full merge mined block', { version: auxVersion(p), size: fullMerged, auxpow: GOOD_AUX }, '4,000,000 of 4,000,000 bytes allowed<small>4,001,410 bytes with the header and the proof.</small>', '1,234 bytes'],
+    ['one byte over the limit, mined alone', { version: soloVersion(p), size: HEADER_BYTES + max + 1, auxpow: null }, 'not readable', null],
+    ['one byte over the limit, merge mined', { version: auxVersion(p), size: fullMerged + 1, auxpow: GOOD_AUX }, 'not readable', '1,234 bytes'],
+    ['smaller than the header', { version: soloVersion(p), size: HEADER_BYTES - 1, auxpow: null }, 'not readable', null],
+    ['exactly the header', { version: soloVersion(p), size: HEADER_BYTES, auxpow: null }, '0 of 4,000,000 bytes allowed<small>172 bytes with the header.</small>', null],
+    ['exactly header, length and proof', { version: auxVersion(p), size: HEADER_BYTES + 4 + 1234, auxpow: GOOD_AUX }, '0 of 4,000,000 bytes allowed<small>1,410 bytes with the header and the proof.</small>', '1,234 bytes'],
+    ['one byte short of header, length and proof', { version: auxVersion(p), size: HEADER_BYTES + 4 + 1233, auxpow: GOOD_AUX }, 'not readable', 'not readable'],
+    ['far too small for the proof', { version: auxVersion(p), size: 1000, auxpow: GOOD_AUX }, 'not readable', 'not readable'],
+    ['a proof size that cannot be read', { version: auxVersion(p), size: 9000, auxpow: { ...GOOD_AUX, bytes: 'x' } }, 'not readable<small>9,000 bytes with the header and the proof.</small>', 'not readable'],
+  ];
+  for (const [what, change, size, proofRow] of cases) {
+    await withFixedChain(
+      (blocks) => Object.assign(blocks[3], change),
+      async (page) => {
+        const body = (await page('/explorer/block/3')).body;
+        assert.equal(row(body, 'Size'), size, what);
+        assert.equal(row(body, 'Proof size'), proofRow, what);
+      },
+    );
+  }
+});
+
+// The smallest proof src/core/auxpow.ts accepts for a tree of 2^h slots: one input whose script is the mark,
+// the root, the tree size and the nonce, no output, an empty coinbase branch.
+function smallestProof(id: Uint8Array, h: number): Uint8Array {
+  const u32 = (n: number) => Uint8Array.of(n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, (n >>> 24) & 0xff);
+  const cat = (...parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((n, x) => n + x.length, 0));
+    let at = 0;
+    for (const x of parts) {
+      out.set(x, at);
+      at += x.length;
+    }
+    return out;
+  };
+  const sha256d = (b: Uint8Array) => new Uint8Array(createHash('sha256').update(createHash('sha256').update(b).digest()).digest());
+  const chainBranch = Array.from({ length: h }, (_, i) => new Uint8Array(32).fill(i + 1));
+  const chainIndex = expectedIndex(0, 77, h);
+  const root = climb(auxLeafOfBlockId(id), chainBranch, chainIndex);
+  const script = cat(MERGED_MINING_MARK, root.slice().reverse(), u32(2 ** h), u32(0));
+  const coinbase = cat(u32(1), Uint8Array.of(1), new Uint8Array(32), u32(0xffffffff), Uint8Array.of(script.length), script, u32(0xffffffff), Uint8Array.of(0), u32(0));
+  const parent = new Uint8Array(80);
+  parent.set(u32(0x20000000), 0);
+  parent.set(sha256d(coinbase), 36);
+  return cat(coinbase, new Uint8Array(32), Uint8Array.of(0), u32(0), Uint8Array.of(h), ...chainBranch, u32(chainIndex), parent);
+}
+
+test('a proof smaller than the tree it claims reads not readable, and the smallest real proof still reads', async () => {
+  const p = SWITCHED;
+  const id = new Uint8Array(32).fill(0xf0);
+  for (const h of [0, 1, 3, 30]) {
+    const tree = 2 ** h;
+    const smallest = smallestProof(id, h);
+    const parsed = checkAuxPow(auxLeafOfBlockId(id), p.auxChainId, smallest);
+    assert.equal(parsed.chainBranch.length, h);
+    assert.equal(smallest.length, minProofBytes(tree), `the bound is the smallest real proof for a tree of ${tree}`);
+    const built = buildAuxProof(p, id, 1n, { treeHeight: h, coinbaseBranchLength: 0 });
+    assert.ok(built.length > minProofBytes(tree), `the core builder's proof for a tree of ${tree} is above the bound`);
+    const chainIndex = expectedIndex(0, p.auxChainId, h);
+    for (const [bytes, reads] of [
+      [smallest.length, true],
+      [built.length, true],
+      [smallest.length - 1, false],
+    ] as const) {
+      await withFixedChain(
+        (blocks) => Object.assign(blocks[3], { version: auxVersion(p), size: 4_000_000, auxpow: { ...GOOD_AUX, bytes, treeSize: tree, chainIndex } }),
+        async (page) => {
+          const body = (await page('/explorer/block/3')).body;
+          const what = `tree ${tree}, ${bytes} bytes`;
+          assert.equal(row(body, 'Proof size'), reads ? `${fmtInt(bytes)} bytes` : 'not readable', what);
+          assert.equal(row(body, 'Tree slot'), reads ? `Slot ${fmtInt(chainIndex)} in a tree of ${fmtInt(tree)}<small>Slots count from 0.</small>` : 'not readable', what);
+        },
+      );
+    }
+  }
+  // The reader's case: one byte beside a tree of 2^30 slots.
+  await withFixedChain(
+    (blocks) => Object.assign(blocks[3], { version: auxVersion(p), size: 9000, auxpow: { ...GOOD_AUX, bytes: 1, treeSize: 2 ** 30, chainIndex: 7 } }),
+    async (page) => {
+      const body = (await page('/explorer/block/3')).body;
+      assert.equal(row(body, 'Proof size'), 'not readable');
+      assert.equal(row(body, 'Tree slot'), 'not readable');
+    },
+  );
+});
+
+test('a parent hash equal to the block id reads not readable, and the sentence about the parent block does not show', async () => {
+  // The parent hash in either case, and a node that sends the block id itself in upper case.
+  for (const [own, id] of [['f0'.repeat(32), 'f0'.repeat(32)], ['F0'.repeat(32), 'f0'.repeat(32)], ['f0'.repeat(32), 'F0'.repeat(32)]]) {
+    await withFixedChain(
+      (blocks) => Object.assign(blocks[3], { id, version: auxVersion(SWITCHED), size: 9000, auxpow: { ...GOOD_AUX, parentHash: own } }),
+      async (page) => {
+        const body = (await page('/explorer/block/3')).body;
+        assert.equal(row(body, 'Parent block'), 'not readable', own);
+        assert.equal(row(body, 'Mining'), 'Merge mined<small>Found by a pool that mines another chain.</small>', own);
+        assert.equal(row(body, 'Parent version'), '0x20000000');
+      },
+    );
+  }
+});
+
+test('from the switch height only a JSON number counts as a size, and the proof size is bounded by the largest proof', async () => {
+  const p = SWITCHED;
+  for (const size of ['9000', '0x2328', [9000], true, null, -5, 1.5, '<b>x</b>', 'abc']) {
+    await withFixedChain(
+      (blocks) => {
+        Object.assign(blocks[3], { version: auxVersion(p), size, auxpow: GOOD_AUX });
+        Object.assign(blocks[2], { version: soloVersion(p), size });
+      },
+      async (page) => {
+        for (const h of ['3', '2']) {
+          const body = (await page(`/explorer/block/${h}`)).body;
+          assert.equal(row(body, 'Size'), 'not readable', `${h} ${JSON.stringify(size)}`);
+          assert.doesNotMatch(body, /<b>x/);
+        }
+      },
+    );
+  }
+  for (const [bytes, want] of [
+    [MAX_AUXPOW_BYTES, `${MAX_AUXPOW_BYTES.toLocaleString('en-US')} bytes`],
+    [MAX_AUXPOW_BYTES + 1, 'not readable'],
+    [Number.MAX_SAFE_INTEGER, 'not readable'],
+  ] as const) {
+    await withFixedChain(
+      (blocks) => Object.assign(blocks[3], { version: auxVersion(p), size: 4_000_000, auxpow: { ...GOOD_AUX, bytes } }),
+      async (page) => assert.equal(row((await page('/explorer/block/3')).body, 'Proof size'), want, String(bytes)),
+    );
+  }
+});
+
+test('hostile values from the node show as not readable and never reach the page raw', async () => {
+  const fieldCases: [string, Record<string, unknown>][] = [
+    ['Parent block', { parentHash: '<script>alert(1)</script>' }],
+    ['Parent block', { parentHash: 'ab'.repeat(31) }],
+    ['Parent block', { parentHash: 'ab'.repeat(33) }],
+    ['Parent block', { parentHash: 'ab'.repeat(32) + '\n' }],
+    ['Parent block', { parentHash: 'zz'.repeat(32) }],
+    ['Parent block', { parentHash: 42 }],
+    ['Parent block', { parentHash: null }],
+    ['Parent block', { parentHash: ['ab'.repeat(32)] }],
+    ['Parent version', { parentVersion: '0x20000000' }],
+    ['Parent version', { parentVersion: '536870912' }],
+    ['Parent version', { parentVersion: -1 }],
+    ['Parent version', { parentVersion: 2 ** 32 }],
+    ['Parent version', { parentVersion: 1.5 }],
+    ['Parent version', { parentVersion: true }],
+    ['Proof size', { bytes: -5 }],
+    ['Proof size', { bytes: 0 }],
+    ['Proof size', { bytes: '1234' }],
+    ['Proof size', { bytes: 1.5 }],
+    ['Proof size', { bytes: 2 ** 53 }],
+    ['Proof size', { bytes: '<img src=x onerror=alert(1)>' }],
+    ['Tree slot', { treeSize: 8, chainIndex: 8 }],
+    ['Tree slot', { treeSize: 8, chainIndex: -1 }],
+    ['Tree slot', { treeSize: 3, chainIndex: 1 }],
+    ['Tree slot', { treeSize: 0, chainIndex: 0 }],
+    ['Tree slot', { treeSize: 2 ** 31, chainIndex: 0 }],
+    ['Tree slot', { treeSize: '8', chainIndex: 5 }],
+    ['Tree slot', { treeSize: 8, chainIndex: '5' }],
+    ['Tree slot', { treeSize: 8, chainIndex: 2.5 }],
+  ];
+  const good: Record<string, string> = {
+    'Parent block': `<span class="mono">${PARENT}</span>`,
+    'Parent version': '0x20000000',
+    'Proof size': '1,234 bytes',
+    'Tree slot': 'Slot 5 in a tree of 8',
+  };
+  const raw = /<script|<img|onerror=|&lt;script|&lt;img/;
+  for (const [dt, bad] of fieldCases) {
+    await withFixedChain(
+      (blocks) => Object.assign(blocks[3], { version: auxVersion(SWITCHED), size: 9000, auxpow: { ...GOOD_AUX, ...bad } }),
+      async (page) => {
+        const r = await page('/explorer/block/3');
+        assert.equal(r.status, 200, JSON.stringify(bad));
+        assert.equal(row(r.body, dt), 'not readable', JSON.stringify(bad));
+        for (const other of Object.keys(good)) if (other !== dt) assert.ok(row(r.body, other)?.startsWith(good[other]), `${other} stays readable next to ${JSON.stringify(bad)}`);
+        assert.doesNotMatch(r.body, raw, JSON.stringify(bad));
+        // The sentence about the parent block stands only when the parent block row can show it.
+        assert.equal(/The work is in the parent block below/.test(row(r.body, 'Mining') ?? ''), dt !== 'Parent block', JSON.stringify(bad));
+      },
+    );
+  }
+  // The watcher reads blocks with the same reader, so a hostile proof must never make it throw.
+  const base = { id: 'ab'.repeat(32), height: 5, prevId: 'cd'.repeat(32), timestamp: T0, difficulty: '1', miner: 'x', txIds: [] };
+  for (const auxpow of ['<x>', [1], 7, { parentHash: {}, treeSize: {}, bytes: [] }, null, undefined]) {
+    assert.doesNotThrow(() => readBlock({ ...base, version: 'v', auxpow }), JSON.stringify(auxpow));
+  }
+  assert.equal(readBlock({ ...base }).auxpow, null);
+  assert.equal(readBlock({ ...base, auxpow: null }).auxpow, null);
+  assert.deepEqual(readAux(GOOD_AUX), { parentHash: PARENT, parentVersion: 0x20000000, bytes: 1234, treeSize: 8, chainIndex: 5 });
+  const nothing = { parentHash: null, parentVersion: null, bytes: null, treeSize: null, chainIndex: null };
+  for (const v of ['<x>', [1], 7, true, {}]) assert.deepEqual(readAux(v), nothing, JSON.stringify(v));
+});
+
+test('the stylesheet draws the bar of a merge mined row', () => {
+  const css = readFileSync(new URL('./public/style.css', import.meta.url), 'utf8');
+  assert.match(css, /\.list\.latest tr\.merged td:first-child\{position:relative\}/);
+  assert.match(css, /\.list\.latest tr\.merged td:first-child:before\{content:"";position:absolute;left:-\.75rem;[^}]*width:3px;background:var\(--violet\)\}/);
+});
+
+// refresh.js run against a small stand in for the browser page, enough for the block list's refresh.
+class El {
+  childNodes: El[];
+  dataset: Record<string, string> = {};
+  attrs: Record<string, string> = {};
+  classList = { add() {}, remove() {} };
+  hidden = false;
+  className = '';
+  textContent = '';
+  tag: string;
+  id: string;
+  focusedWith: unknown = null;
+  onFocus: ((el: El) => void) | null = null;
+  constructor(kids: El[] = [], opts: { height?: number; href?: string; tag?: string; id?: string; name?: string } = {}) {
+    this.childNodes = kids;
+    this.tag = opts.tag ?? (opts.href !== undefined ? 'a' : 'div');
+    this.id = opts.id ?? '';
+    if (opts.height !== undefined) this.dataset.height = String(opts.height);
+    if (opts.href !== undefined) this.attrs.href = opts.href;
+    if (opts.name !== undefined) this.attrs.name = opts.name;
+  }
+  contains(x: unknown): boolean {
+    return x === this || this.childNodes.some((c) => c.contains(x));
+  }
+  replaceChildren(...kids: El[]): void {
+    this.childNodes = kids;
+  }
+  before(): void {}
+  setAttribute(k: string, v: string): void {
+    this.attrs[k] = v;
+  }
+  getAttribute(k: string): string | null {
+    return this.attrs[k] ?? null;
+  }
+  matches(sel: string): boolean {
+    return sel.split(',').map((x) => x.trim()).includes(this.tag);
+  }
+  querySelectorAll(sel: string): El[] {
+    assert.ok(sel === 'a[href]' || sel === 'input, select, textarea', sel);
+    const hit = (c: El) => (sel === 'a[href]' ? c.tag === 'a' && c.attrs.href !== undefined : c.matches(sel));
+    const out: El[] = [];
+    const walk = (e: El): void => {
+      for (const c of e.childNodes) {
+        if (hit(c)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  focus(opts: unknown): void {
+    this.focusedWith = opts;
+    this.onFocus?.(this);
+  }
+}
+
+// A page with the rows of blocks `rows`, a pager with links `pager` and, if given, a control in the pager.
+// Each round the node has one block more.
+function refreshPage(rows: number[], pager: string[], control?: { tag: string; id?: string; name?: string }) {
+  const make = (hs: number[], links: string[]) => ({
+    'ex-summary': new El([new El()]),
+    'ex-rows': new El(hs.map((h) => new El([new El([], { href: `/explorer/block/${h}` })], { height: h }))),
+    'ex-pager': new El([...links.map((href) => new El([], { href })), ...(control ? [new El([], control)] : [])]),
+  });
+  const notes: El[] = [];
+  const page: Record<string, El> = make(rows, pager);
+  const box = new El();
+  box.dataset.refresh = '/explorer?fragment=1';
+  let shift = 0;
+  let pending: (() => void) | null = null;
+  const document = {
+    hidden: false,
+    activeElement: null as El | null,
+    getElementById: (id: string) => (id === 'ex-live' ? box : (page[id] ?? null)),
+    querySelectorAll: () => page['ex-rows'].childNodes,
+    querySelector: () => null,
+    createElement: () => {
+      const n = new El();
+      notes.push(n);
+      return n;
+    },
+    importNode: (n: El) => n,
+    addEventListener() {},
+  };
+  const focusHere = (el: El) => (document.activeElement = el);
+  vm.runInNewContext(readFileSync(new URL('./public/refresh.js', import.meta.url), 'utf8'), {
+    document,
+    fetch: async () => ({ ok: true, text: async () => 'fresh' }),
+    DOMParser: class {
+      parseFromString() {
+        shift++;
+        const fresh: Record<string, El> = make(rows.map((h) => h + shift), pager);
+        for (const part of Object.values(fresh)) for (const a of [...part.querySelectorAll('a[href]'), ...part.querySelectorAll('input, select, textarea')]) a.onFocus = focusHere;
+        return { getElementById: (id: string) => fresh[id] ?? null };
+      }
+    },
+    setTimeout: (fn: () => void) => ((pending = fn), 1),
+    clearTimeout() {},
+  });
+  box.onFocus = focusHere;
+  return {
+    page,
+    box,
+    document,
+    notes,
+    control: () => page['ex-pager'].querySelectorAll('input, select, textarea')[0] ?? null,
+    link: (part: string, href: string) => page[part].querySelectorAll('a[href]').find((a) => a.attrs.href === href) ?? null,
+    heights: () => page['ex-rows'].childNodes.map((r) => Number(r.dataset.height)),
+    async round() {
+      const fn = pending as (() => void) | null;
+      assert.ok(fn, 'a round is scheduled');
+      pending = null;
+      fn();
+      for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+    },
+  };
+}
+
+test('a refresh swaps the three parts together and puts the keyboard focus back on the same link or on the list', async () => {
+  // Focus on a pager link: the parts are swapped, and the focus moves to the new link with the same address.
+  const a = refreshPage([5, 4, 3], ['/explorer?page=2']);
+  a.document.activeElement = a.link('ex-pager', '/explorer?page=2');
+  await a.round();
+  assert.deepEqual(a.heights(), [6, 5, 4]);
+  const back = a.document.activeElement as El | null;
+  assert.ok(back && back !== a.box && back.attrs.href === '/explorer?page=2' && a.page['ex-pager'].contains(back), 'the focus is on the new pager link');
+  assert.equal(JSON.stringify(back.focusedWith), '{"preventScroll":true}');
+
+  // Focus on a row that is still there after the swap.
+  const b = refreshPage([5, 4, 3], []);
+  b.document.activeElement = b.link('ex-rows', '/explorer/block/4');
+  await b.round();
+  assert.deepEqual(b.heights(), [6, 5, 4]);
+  assert.equal((b.document.activeElement as El | null)?.attrs.href, '/explorer/block/4');
+  assert.ok(b.page['ex-rows'].contains(b.document.activeElement));
+
+  // Focus on a row that leaves the page with the swap: the focus goes to the list's box, which can take it.
+  const c = refreshPage([5, 4, 3], []);
+  c.document.activeElement = c.link('ex-rows', '/explorer/block/3');
+  await c.round();
+  assert.deepEqual(c.heights(), [6, 5, 4]);
+  assert.equal(c.document.activeElement, c.box);
+  assert.equal(c.box.attrs.tabindex, '-1');
+  assert.equal(JSON.stringify(c.box.focusedWith), '{"preventScroll":true}');
+
+  // No focus in the parts: swapped, and the focus is not touched.
+  const d = refreshPage([5, 4, 3], []);
+  const elsewhere = new El([], { href: '/' });
+  d.document.activeElement = elsewhere;
+  await d.round();
+  assert.deepEqual(d.heights(), [6, 5, 4]);
+  assert.equal(d.document.activeElement, elsewhere);
+  assert.equal(elsewhere.focusedWith, null);
+});
+
+test('focus in a control outside the swapped parts, such as the search box, never holds the refresh back', async () => {
+  const r = refreshPage([5, 4, 3], []);
+  const search = new El([], { tag: 'input', id: 'q', name: 'q' });
+  r.document.activeElement = search;
+  for (let i = 1; i <= 12; i++) {
+    await r.round();
+    assert.deepEqual(r.heights(), [5 + i, 4 + i, 3 + i], `round ${i} swaps`);
+  }
+  assert.equal(r.document.activeElement, search, 'the focus stays in the search box');
+  assert.equal(search.focusedWith, null);
+  assert.ok(r.notes.every((n) => n.hidden), 'no note shows');
+});
+
+test('focus in a control inside the pager holds the refresh back for 6 rounds, then the swap happens and the focus is back on that control', async () => {
+  for (const control of [{ tag: 'select', id: 'per', name: 'per' }, { tag: 'select', name: 'per' }, { tag: 'input', id: 'jump' }]) {
+    const what = JSON.stringify(control);
+    const r = refreshPage([5, 4, 3], ['/explorer?page=2'], control);
+    const first = r.control();
+    assert.ok(first);
+    r.document.activeElement = first;
+    for (let i = 1; i <= 6; i++) {
+      await r.round();
+      assert.deepEqual(r.heights(), [5, 4, 3], `${what}: round ${i} waits`);
+      assert.ok(r.notes.every((n) => n.hidden), `${what}: a round that waits shows no note`);
+    }
+    await r.round();
+    assert.deepEqual(r.heights(), [12, 11, 10], `${what}: round 7 swaps`);
+    const back = r.document.activeElement as El | null;
+    assert.ok(back && back !== first && back === r.control(), `${what}: the focus is on the fresh control`);
+    assert.equal(JSON.stringify(back.focusedWith), '{"preventScroll":true}');
+    assert.ok(r.notes.every((n) => n.hidden), `${what}: the forced swap shows no note`);
+  }
+});
+
+test('focus that leaves a control inside the pager early lets the next round swap, and a later wait starts again from 0', async () => {
+  const r = refreshPage([5, 4, 3], [], { tag: 'select', id: 'per' });
+  r.document.activeElement = r.control();
+  for (let i = 0; i < 3; i++) await r.round();
+  assert.deepEqual(r.heights(), [5, 4, 3]);
+  r.document.activeElement = null;
+  await r.round();
+  assert.deepEqual(r.heights(), [9, 8, 7], 'the next round after the focus leaves swaps');
+  r.document.activeElement = r.control();
+  for (let i = 1; i <= 6; i++) {
+    await r.round();
+    assert.deepEqual(r.heights(), [9, 8, 7], `a new wait, round ${i}`);
+  }
+  await r.round();
+  assert.deepEqual(r.heights(), [16, 15, 14]);
+});
+
+test('merge mined blocks with large sizes raise no alert on the status watcher', async () => {
+  const h = await setup();
+  try {
+    const params = h.watcher.cfg.params;
+    for (let i = 0; i < 40; i++) {
+      const prev = h.nodes[0].tip();
+      const merged = i % 2 === 0;
+      const b: FakeBlock = {
+        ...makeBlock(prev, prev.timestamp + 2),
+        version: merged ? auxVersion(params) : soloVersion(params),
+        size: merged ? 4_022_276 : 4_000_172,
+        auxpow: merged ? GOOD_AUX : null,
+      };
+      for (const n of h.nodes) {
+        n.blocks.push(b);
+        if (b.height >= 12) n.checkpointHeight = Math.floor((b.height - 2) / 10) * 10;
+      }
+      h.clock.t = Math.max(h.clock.t, b.timestamp + 1);
+      await h.watcher.tick();
+    }
+    assert.deepEqual(h.records(), []);
+    assert.equal(h.store.openAlerts().length, 0);
+  } finally {
+    await h.close();
   }
 });

@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import type { Server, ServerResponse } from 'node:http';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -44,12 +44,11 @@ export function createMonitorServer(watcher: Watcher): Server {
   const assetCache = (url: URL, font: boolean) => (url.searchParams.get('v') === frame.version ? LONG_CACHE : font ? FONT_CACHE : 'no-cache');
   const explorerMain = (body: string): string => `<main class="explorer part grid-skin"><div class="wrap"><div class="tag">${esc(network)} network</div>${body}</div></main>`;
 
-  return createServer((req, res) => {
-    void (async () => {
+  const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      // The target is checked before anything parses it. new URL throws on targets such as "/\\" or "//[".
+      const url = parseTarget(req.url);
+      if (!url) return send(res, 400, 'text/plain; charset=utf-8', 'Bad request.');
       if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'text/plain; charset=utf-8', 'Only GET is supported.');
-      const raw = req.url ?? '/';
-      if (raw.length > MAX_URL || !raw.startsWith('/') || raw.startsWith('//')) return send(res, 400, 'text/plain; charset=utf-8', 'Bad request.');
-      const url = new URL(raw, 'http://localhost');
       const path = url.pathname;
 
       if (path.startsWith('/static/')) {
@@ -94,7 +93,7 @@ export function createMonitorServer(watcher: Watcher): Server {
       }
 
       if (path === '/explorer' || path.startsWith('/explorer/')) {
-        const primary = watcher.primary();
+        const primary = watcher.explorerNode();
         const page = await explorerPage(
           {
             params: watcher.cfg.params,
@@ -114,7 +113,8 @@ export function createMonitorServer(watcher: Watcher): Server {
         if (page.redirect) {
           // Every redirect is built from a checked height, a lower case block or transaction id, or a valid address.
           res.writeHead(303, { location: page.redirect, 'cache-control': 'no-store', ...SECURITY_HEADERS });
-          return res.end();
+          res.end();
+          return;
         }
         if (page.bare) return send(res, page.status, 'text/html; charset=utf-8', page.body);
         return send(res, page.status, 'text/html; charset=utf-8', layout(`${page.title} | LMEOW explorer`, 'explorer', explorerMain(page.body), frame));
@@ -133,12 +133,53 @@ export function createMonitorServer(watcher: Watcher): Server {
           frame,
         ),
       );
-    })().catch((err: Error) => {
-      console.error(`monitor page error: ${err.message}`);
-      if (!res.headersSent) send(res, 500, 'text/plain; charset=utf-8', 'Something went wrong on this page. Try again in a moment.');
-      else res.end();
-    });
+  };
+
+  return createServer((req, res) => {
+    // A request or answer that fails on its own socket is logged by nobody and ends nothing.
+    req.on('error', () => {});
+    res.on('error', () => {});
+    let running: Promise<void>;
+    try {
+      running = handle(req, res);
+    } catch (err) {
+      running = Promise.reject(err);
+    }
+    running.catch((err: unknown) => failed(res, err));
   });
+}
+
+// Gives the parsed URL of a request target, or null when the target is refused.
+// The path is the text before the first "?". It must start with one "/" followed by something
+// other than "/" or "\\", so the URL parser never reads a host from it.
+function parseTarget(raw: string | undefined): URL | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_URL) return null;
+  // Only visible ASCII. The URL parser drops tabs and new lines, which could join two slashes.
+  if (!/^[\x21-\x7e]+$/.test(raw)) return null;
+  const q = raw.indexOf('?');
+  const path = q < 0 ? raw : raw.slice(0, q);
+  if (path[0] !== '/' || path[1] === '/' || path[1] === '\\') return null;
+  try {
+    const url = new URL(raw, 'http://localhost');
+    return url.host === 'localhost' ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+// The last answer of a page that threw. It never throws itself.
+function failed(res: ServerResponse, err: unknown): void {
+  try {
+    console.error(`monitor page error: ${err instanceof Error ? err.message : String(err)}`);
+    if (!res.headersSent) send(res, 500, 'text/plain; charset=utf-8', 'Something went wrong on this page. Try again in a moment.');
+    else res.destroy();
+  } catch {
+    try {
+      res.destroy();
+    } catch {
+      // The socket is gone already.
+    }
+  }
 }
 
 function send(res: ServerResponse, status: number, type: string, body: string | Buffer, cache = 'no-store'): void {

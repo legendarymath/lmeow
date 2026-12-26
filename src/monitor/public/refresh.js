@@ -47,14 +47,42 @@
       return top;
     };
 
+    // The three parts are replaced together or not at all, so the rows, the page range and its note
+    // always match. Focus outside the parts never holds the swap back, since the swap does not touch it.
+    // Focus on a control inside the parts holds it back for at most WAIT_ROUNDS rounds. A round that waits
+    // is not a failure and shows no note. After the swap the focus goes back where it was: the control with
+    // the same id or name, or the link with the same address, else the list's box, without a scroll.
+    const WAIT_ROUNDS = 6;
+    let waited = 0;
     const swap = (doc) => {
       const before = topHeight();
       const focused = document.activeElement;
-      for (const id of ['ex-summary', 'ex-rows', 'ex-pager']) {
-        const fresh = doc.getElementById(id);
-        const old = document.getElementById(id);
-        if (!fresh || !old || (focused && old.contains(focused))) continue;
-        old.replaceChildren(...Array.from(fresh.childNodes, (n) => document.importNode(n, true)));
+      const parts = ['ex-summary', 'ex-rows', 'ex-pager'].map((id) => [document.getElementById(id), doc.getElementById(id)]);
+      if (parts.some(([old, fresh]) => !old || !fresh)) return;
+      const inside = focused !== null && parts.some(([old]) => old.contains(focused));
+      const control = inside && typeof focused.matches === 'function' && focused.matches('input, select, textarea');
+      if (control && waited < WAIT_ROUNDS) {
+        waited++;
+        return;
+      }
+      waited = 0;
+      const id = control ? focused.id : '';
+      const name = control ? focused.getAttribute('name') : null;
+      const href = inside && !control && typeof focused.getAttribute === 'function' ? focused.getAttribute('href') : null;
+      for (const [old, fresh] of parts) old.replaceChildren(...Array.from(fresh.childNodes, (n) => document.importNode(n, true)));
+      if (inside) {
+        let target = null;
+        for (const [old] of parts) {
+          for (const el of old.querySelectorAll(control ? 'input, select, textarea' : 'a[href]')) {
+            if (target !== null) break;
+            if (control ? (id !== '' ? el.id === id : name !== null && el.getAttribute('name') === name) : href !== null && el.getAttribute('href') === href) target = el;
+          }
+        }
+        if (target === null) {
+          box.setAttribute('tabindex', '-1');
+          target = box;
+        }
+        target.focus({ preventScroll: true });
       }
       if (before < 0) return;
       for (const tr of document.querySelectorAll('#ex-rows tr[data-height]')) {

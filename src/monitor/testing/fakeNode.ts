@@ -15,6 +15,10 @@ export interface FakeBlock {
   difficulty: string;
   miner: string;
   txs: Record<string, unknown>[];
+  // Left out, these are 1, 176 and null as before merged mining. Tests may set any value, hostile ones too.
+  version?: unknown;
+  size?: unknown;
+  auxpow?: unknown;
 }
 
 export const T0 = 1_800_000_000;
@@ -47,6 +51,10 @@ export class FakeNode {
   minedOffset = 0n;
   reserveOffset = 0n;
   down = false;
+  // A node from before merged mining: its blocks carry no auxpow field at all.
+  oldShape = false;
+  // A far node behind its doorway: it answers status, blocks, checkpoints and events, and 404 for the rest.
+  limited = false;
   accounts = new Map<string, { balance: bigint; nonce: number; keyKnown?: boolean }>();
   url = '';
   // Every request path the explorer or the watcher sent, for counting node requests.
@@ -136,13 +144,18 @@ export class FakeNode {
       res.on('close', () => this.streams.delete(res));
       return;
     }
+    if (this.limited && !(parts[0] === 'block' && parts.length === 2) && url.pathname !== '/checkpoints/latest') {
+      res.writeHead(404, { 'content-type': 'text/html' });
+      res.end('<html><body>404 Not Found</body></html>');
+      return;
+    }
     if (parts[0] === 'block' && parts.length === 2) {
       const key = parts[1];
       const b = /^\d+$/.test(key) ? this.blocks[Number(key)] : this.blocks.find((x) => x.id === key);
       if (!b) return json(404, { error: `no block ${key}`, code: 'not-found' });
       const out: Record<string, unknown> = {
         id: b.id,
-        version: 1,
+        version: b.version === undefined ? 1 : b.version,
         height: b.height,
         prevId: b.prevId,
         txRoot: '0'.repeat(64),
@@ -151,7 +164,8 @@ export class FakeNode {
         miner: b.miner,
         extra: '0'.repeat(64),
         nonce: '0',
-        size: 176,
+        size: b.size === undefined ? 176 : b.size,
+        ...(this.oldShape ? {} : { auxpow: b.auxpow === undefined ? null : b.auxpow }),
         onBestChain: true,
         confirmations: this.height() - b.height + 1,
         txIds: b.txs.map((t) => t.id),
@@ -183,4 +197,23 @@ export class FakeNode {
 
 export function fakeAddress(params: Params): string {
   return encodeAddress(params, randomBytes(32));
+}
+
+// Four blocks with fixed ids, miners and transactions. testing/v1Pages.golden.json holds the
+// explorer's pages for them as the explorer rendered them before merged mining.
+export function fixedChain(params: Params): FakeBlock[] {
+  const hex = (c: string) => c.repeat(64);
+  const addr = (c: number) => encodeAddress(params, new Uint8Array(32).fill(c));
+  const transfer = { id: hex('a'), version: 1, type: 0, nonce: 0, from: addr(1), to: addr(2), amount: '100000000', fee: '1000000', memo: '' };
+  const release = { id: hex('b'), version: 1, type: 1, nonce: 0, from: addr(3), to: addr(1), amount: '5000000000', fee: '0', burnId: hex('c'), burnTickets: '100000000' };
+  const ids = ['c0', 'd0', 'e0', 'f0'].map((c) => c.repeat(32));
+  return ids.map((id, i) => ({
+    id,
+    height: i,
+    prevId: i === 0 ? '0'.repeat(64) : ids[i - 1],
+    timestamp: T0 + 60 * i,
+    difficulty: '20000',
+    miner: hex(String.fromCharCode(0x35 + i)),
+    txs: i === 3 ? [release, transfer] : [],
+  }));
 }

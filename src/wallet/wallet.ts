@@ -231,13 +231,15 @@ export class UnclearSendError extends Error {
   }
 }
 
-// Answers that leave open whether the node took the transaction.
-const UNCLEAR = new Set(['unreachable', 'bad-response']);
+// Answers that leave open whether the node took the transaction. The node says internal when it
+// broke while it worked on the request, which can be after it took the bytes.
+const UNCLEAR = new Set(['unreachable', 'bad-response', 'internal']);
 // Answers that mean the node already holds this exact transaction.
 const KNOWN = new Set(['known', 'tx-known', 'already-known', 'duplicate']);
 
+// An error that is no answer of the node says nothing about the bytes either.
 function isUnclear(e: unknown): boolean {
-  return e instanceof NodeError && (UNCLEAR.has(e.code) || /^http-5\d\d$/.test(e.code));
+  return !(e instanceof NodeError) || UNCLEAR.has(e.code) || /^http-5\d\d$/.test(e.code);
 }
 
 export interface SubmitOptions {
@@ -245,6 +247,8 @@ export interface SubmitOptions {
   attempts?: number;
   // Wait between two tries in milliseconds. Default 1000.
   retryMs?: number;
+  // Called each time the node leaves open whether it took the bytes.
+  onUnclear?: () => void;
 }
 
 // Sends signed bytes until the node answers clearly. Every try sends the same
@@ -258,6 +262,7 @@ export async function submitSigned(client: NodeClient, signed: SignedSend, opts:
     } catch (e) {
       if (e instanceof NodeError && KNOWN.has(e.code)) return signed.txid;
       if (!isUnclear(e)) throw e;
+      opts.onUnclear?.();
       if (i + 1 >= attempts) throw new UnclearSendError(signed);
       await new Promise((r) => setTimeout(r, retryMs));
     }
@@ -282,7 +287,7 @@ export async function sendNow(
   ownAddress: string,
   req: SendRequest,
   maxFee?: bigint,
-  opts: SubmitOptions & { doorVault?: string } = {},
+  opts: SubmitOptions & { doorVault?: string; alive?: () => boolean } = {},
 ): Promise<SentResult> {
   const vault = opts.doorVault ?? doorVaultFor(params);
   const ctx = await sendContext(params, client, ownAddress);
@@ -301,7 +306,13 @@ export async function sendNow(
       throw e;
     }
   };
-  let signed = signPlan(params, key, plan, nonce);
+  // The key is looked at in the same step as each signature, with no wait between them.
+  // A lock wipes the key in place, so a key that is no longer alive signs nothing (docs/SPEC.md 13.8, key section point 19).
+  const sign = (p: SendPlan): SignedSend => {
+    if (opts.alive && !opts.alive()) throw new InputError('The wallet was locked. Nothing was sent.');
+    return signPlan(params, key, p, nonce);
+  };
+  let signed = sign(plan);
   let code: string;
   try {
     return await submit(signed, plan, false);
@@ -318,7 +329,7 @@ export async function sendNow(
     if (plan.fee > approved) {
       throw new InputError(`The next block needs another key now, and this transfer costs ${formatAmount(plan.fee)} LMEOW. Nothing was sent. Check the send again.`);
     }
-    signed = signPlan(params, key, plan, nonce);
+    signed = sign(plan);
     return submit(signed, plan, false);
   }
   const firstMin = transferMinFee(ctx.feeParams, 0, plan.memo);
@@ -327,7 +338,7 @@ export async function sendNow(
     throw new InputError(`The chain no longer holds this address's key, so this send has to be a first transfer at ${formatAmount(firstMin)} LMEOW. Nothing was sent. Check the send again.`);
   }
   plan = planSend(params, ownAddress, { ...ctx, keyKnown: false }, req, vault);
-  signed = signPlan(params, key, plan, nonce);
+  signed = sign(plan);
   return submit(signed, plan, true);
 }
 

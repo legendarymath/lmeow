@@ -125,7 +125,8 @@ test('the page without a key: a tab from a pay link shows the wait note and wher
   const app = readFileSync(join(import.meta.dirname, 'ui', 'app.js'), 'utf8');
   const nokey = /<section id="v-nokey" hidden>([\s\S]*?)<\/section>/.exec(html)![1];
   assert.match(nokey, /<div id="nokey-lost">\s*<h2>This page lost its <em>session key<\/em><\/h2>/);
-  assert.match(nokey, /<p id="nokey-pay" hidden>The address is in the terminal window where the wallet is running\./);
+  // True for the desktop window and for a wallet started in a terminal.
+  assert.match(nokey, /<p id="nokey-pay" hidden>Your LMEOW Wallet window picks it up\. To open that window, start the wallet from its shortcut\. If you started the wallet in a terminal, open the full address it printed there\.<\/p>/);
   assert.match(app, /\$\('nokey-lost'\)\.hidden = fromPayLink;/);
   assert.match(app, /\$\('nokey-pay'\)\.hidden = !where;/);
   // Every way to the no key view goes through the one function that picks the text.

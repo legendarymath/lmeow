@@ -39,8 +39,27 @@
    <div class="tag" id="net">Connecting</div>
    <p class="caution" id="test-note" hidden><svg class="icon" aria-hidden="true"><use href="#warning"/></svg><span>Test software for a test network. Coins here have no value.</span></p>
 
+   <div class="update" id="update" role="status" hidden>
+    <p>A newer LMEOW Wallet is out.</p>
+    <button type="button" class="text-link" id="update-open">Open the download page</button>
+   </div>
+
    <p class="msg" id="msg" role="alert" hidden></p>
    <p class="msg ok" id="pay-wait" role="status" hidden></p>
+   <p class="msg ok" id="sending" role="status" hidden></p>
+   <div id="pay-ask" role="status" hidden>
+    <p class="msg ok">A payment request is waiting. A web page asks for it, and the wallet cannot tell which page. Go on only if you asked for this yourself a moment ago. If you did not, put it aside.</p>
+    <div class="actions">
+     <button type="button" class="action primary" id="pay-look"><svg class="icon" aria-hidden="true"><use href="#spec"/></svg><span>Look at it</span></button>
+     <button type="button" class="action secondary" id="pay-aside"><span>Put it aside</span></button>
+    </div>
+   </div>
+
+   <section id="closed" role="alert" hidden>
+    <p class="lead">The wallet has closed. Open it again from its icon.</p>
+    <p class="hint">If you were sending a transfer, look at the history before you send it again.</p>
+    <p class="hint">You can close this window.</p>
+   </section>
 
    <section id="v-loading">
     <p class="lead">Opening the wallet.</p>
@@ -51,7 +70,7 @@
      <h2>This page lost its <em>session key</em></h2>
      <p>Close this page and start the wallet again from its shortcut. If you started it in a terminal, open the full address it printed there. It ends with a long code after the # sign.</p>
     </div>
-    <p id="nokey-pay" hidden>The address is in the terminal window where the wallet is running. It ends with a long code after the # sign.</p>
+    <p id="nokey-pay" hidden>Your LMEOW Wallet window picks it up. To open that window, start the wallet from its shortcut. If you started the wallet in a terminal, open the full address it printed there.</p>
    </section>
 
    <section id="v-start" hidden>
@@ -67,6 +86,7 @@
     <h2>Write these 24 words <em>on paper</em></h2>
     <p>In this order. Anyone who has them can take your coins. If you lose them and this file, nobody can get the coins back. This is the only time the page shows them.</p>
     <ol class="words" id="words"></ol>
+    <p class="hint">Write them on paper only. Never copy them, photograph them or take a screenshot.</p>
     <div class="actions">
      <button type="button" class="action primary" id="words-done"><svg class="icon" aria-hidden="true"><use href="#check"/></svg><span>They are on paper</span></button>
     </div>
@@ -148,10 +168,11 @@
 
    <section id="v-review" hidden>
     <h2>Send <em>this?</em></h2>
-    <p class="caution" id="r-web" hidden><svg class="icon" aria-hidden="true"><use href="#warning"/></svg><span>A web page filled this in. Check the address and the amount before you send.</span></p>
+    <p class="caution" id="r-web" hidden><svg class="icon" aria-hidden="true"><use href="#warning"/></svg><span>A web page asks for this payment, and the wallet cannot tell which page. Go on only if you asked for this yourself a moment ago. If you did not, press Go back.</span></p>
     <dl class="rows review">
      <div><dt>To</dt><dd class="address" id="r-to"></dd></div>
      <div><dt>Amount</dt><dd id="r-amount"></dd></div>
+     <div><dt id="r-sol-t" hidden>Solana wallet that gets the tokens</dt><dd class="address" id="r-sol-d" hidden><span class="groups" id="r-sol"></span><span class="own">The tokens go to this Solana wallet. It must be your own. Compare every character with your own wallet. The LMEOW wallet cannot check this for you, and a false site could put its own wallet here.</span></dd></div>
      <div><dt>Fee</dt><dd id="r-fee"></dd></div>
      <div><dt>Total</dt><dd id="r-total"></dd></div>
      <div><dt>Left after</dt><dd id="r-after"></dd></div>
@@ -173,6 +194,7 @@
      <p id="sent-line"></p>
      <dl class="rows">
       <div><dt>To</dt><dd class="address" id="sent-to"></dd></div>
+      <div><dt>Fee paid</dt><dd id="sent-fee"></dd></div>
       <div><dt>Transaction id</dt><dd class="address" id="sent-id"></dd></div>
      </dl>
     </div>
@@ -192,6 +214,7 @@
   <div class="foot-text">
    <p>Signatures use ML-DSA-65, the quantum-resistant standard NIST published in 2024 as FIPS 204. Your key never leaves this computer.</p>
    <p id="node-line"></p>
+   <p id="build-line"></p>
   </div>
  </div>
 </footer>

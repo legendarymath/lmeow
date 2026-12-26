@@ -12,6 +12,7 @@ import { request } from 'node:http';
 import { ALREADY_RUNNING, HOME_ENV, OPEN_FILE, askReopen, chooseNetwork, chooseNode, dataHome, makeDataHome, noticePage, openPage, openerFor, portTaken, readSettings, runDesktop, startDesktop, writeOpenFile } from './desktop.ts';
 import type { Screen } from './desktop.ts';
 import { shippedFile } from './files.ts';
+import { readSecret } from './proof.ts';
 import { ALIVE_PATH, REOPEN_HEADER, REOPEN_PATH, UI_FILES } from './server.ts';
 
 const params = getParams('regtest');
@@ -297,11 +298,14 @@ test('a window that does not come up is shown in the default browser instead, an
   const a = (await quiet(() => startDesktop(desktopOptions(dir, { windowWaitMs: 150, screen: never.screen })))).value;
   const dirB = tmp();
   const b = (await quiet(() => startDesktop(desktopOptions(dirB, { windowWaitMs: 400, screen: came.screen })))).value;
+  // The page of this one asks at once. A third wallet used to start first, and on a busy computer that alone took
+  // longer than the 400 ms.
+  const { url, token } = keyIn(came.pages[0]);
+  const asked = (await fetch(`${url.split('#')[0]}api/state`, { headers: { 'x-wallet-token': token } })).status;
   const dirC = tmp();
   const c = (await quiet(() => startDesktop(desktopOptions(dirC, { windowWaitMs: 150, screen: tab.screen })))).value;
   try {
-    const { url, token } = keyIn(came.pages[0]);
-    assert.equal((await fetch(`${url.split('#')[0]}api/state`, { headers: { 'x-wallet-token': token } })).status, 200);
+    assert.equal(asked, 200);
     await sleep(800);
     assert.deepEqual(never.browsers, [never.pages[0]], 'shown once in the default browser');
     assert.deepEqual(came.browsers, [], 'the page asked with the key, so the window is up');
@@ -317,7 +321,7 @@ test('a window that does not come up is shown in the default browser instead, an
 test('a second start makes the running wallet show its window again, and only another program may ask', async () => {
   const dir = tmp();
   const s = fakeScreen('window');
-  const { value: d } = await quiet(() => startDesktop(desktopOptions(dir, { windowWaitMs: 60_000, screen: s.screen })));
+  const { value: d } = await quiet(() => startDesktop(desktopOptions(dir, { build: 2, windowWaitMs: 60_000, screen: s.screen })));
   const dirQuiet = tmp();
   const q = fakeScreen('window');
   const { value: closedOne, lines: quietLines } = await quiet(() => startDesktop(desktopOptions(dirQuiet, { open: false, screen: q.screen })));
@@ -333,28 +337,51 @@ test('a second start makes the running wallet show its window again, and only an
     assert.equal(await ask(port, 'GET', REOPEN_PATH, right), 404);
     assert.equal(s.pages.length, 1, 'none of those opened anything');
 
-    assert.equal(await askReopen(port), true);
+    assert.equal(await askReopen(port, 1500, readSecret(dir)), true);
     assert.equal(s.pages.length, 2);
     assert.ok(existsSync(s.pages[1]), 'a fresh open file for the new window');
-    assert.equal(await askReopen(port), true);
+    assert.equal(await askReopen(port, 1500, readSecret(dir)), true);
     assert.equal(s.pages.length, 2, 'asked again at once, it opens nothing more');
 
     const second = fakeScreen('window');
-    const { value: started, lines } = await quiet(() => runDesktop(desktopOptions(dir, { port, screen: second.screen })));
+    // The window that was asked for a moment ago has not come for its file. A second start used to end in silence
+    // here. Now it waits a moment for a page, and then opens that file itself.
+    const { value: started, lines } = await quiet(() => runDesktop(desktopOptions(dir, { build: 2, port, screen: second.screen, settleMs: 300 })));
     assert.equal(started, false);
     assert.deepEqual(lines, []);
-    assert.deepEqual([second.pages, second.browsers, second.notices], [[], [], []], 'the second start shows nothing itself');
+    assert.deepEqual([second.pages, second.browsers, second.notices], [[s.pages[1]], [], []], 'the second start opens the file that nobody came for');
 
     // A wallet started with --no-open has no window to show again.
     assert.ok(closedOne);
     const quietPort = Number(/http:\/\/127\.0\.0\.1:(\d+)\//.exec(quietLines.join('\n'))![1]);
     assert.equal(await ask(quietPort, 'POST', REOPEN_PATH, right), 404);
-    assert.equal(await askReopen(quietPort), false);
+    assert.equal(await askReopen(quietPort, 1500, readSecret(dirQuiet)), false);
     assert.deepEqual(q.pages, []);
   } finally {
     await d?.close();
     await closedOne?.close();
     for (const x of [dir, dirQuiet]) rmSync(x, { recursive: true, force: true });
+  }
+});
+
+test('a second start from another data folder cannot prove itself: the window is not shown and the start ends in the notice', async () => {
+  const [dir, other] = [tmp(), tmp()];
+  const s = fakeScreen('window');
+  const { value: d } = await quiet(() => startDesktop(desktopOptions(dir, { build: 2, windowWaitMs: 60_000, screen: s.screen })));
+  try {
+    assert.ok(d);
+    const port = Number(new URL(keyIn(s.pages[0]).url).port);
+    assert.equal(readSecret(other), null);
+    assert.equal(await askReopen(port, 1500, readSecret(other)), false);
+    const second = fakeScreen('window');
+    const { value: started, lines } = await quiet(() => runDesktop(desktopOptions(other, { build: 2, port, screen: second.screen })));
+    assert.equal(started, false);
+    assert.deepEqual(lines, [ALREADY_RUNNING]);
+    assert.deepEqual([second.pages, second.browsers, second.notices], [[], [], [portTaken(port)]]);
+    assert.equal(s.pages.length, 1, 'the running wallet opened nothing');
+  } finally {
+    await d?.close();
+    for (const x of [dir, other]) rmSync(x, { recursive: true, force: true });
   }
 });
 

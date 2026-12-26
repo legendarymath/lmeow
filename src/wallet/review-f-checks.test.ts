@@ -1,7 +1,8 @@
 // Two CHECK tests of review F (review_pay_f/findings.test.ts), ported to the flow of
-// docs/SPEC.md 13.8 after that review: the pay tab passes its request to the wallet tab that
-// holds the key, the review opens there, and the hold needs the tab shown, the window focused
-// and no click or key press. What the tests assert about outcomes is the reviewer's.
+// docs/SPEC.md 13.8 after that review: the pay tab hands its request to the wallet program, the
+// page that holds the key fetches it there, the review opens in that page on the holder's press, and the hold needs the
+// page shown, the window focused and no click or key press. What the tests assert about outcomes
+// is the reviewer's.
 // The pretend tab is the one of src/wallet/pay-tabs.test.ts.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -49,7 +50,7 @@ after(async () => {
   for (const w of openWallets) await w.close();
 });
 
-async function wallet(opts: { doorVault?: string; idleMs?: number } = { doorVault: VAULT }): Promise<Wallet> {
+async function wallet(opts: { doorVault?: string; idleMs?: number; clock?: () => number } = { doorVault: VAULT }): Promise<Wallet> {
   const dir = mkdtempSync(join(tmpdir(), 'lmeow-pay-tabs-'));
   const file = join(dir, 'w.json');
   writeKeystore(file, encryptKeystore(params, PHRASE, PASSWORD, FAST));
@@ -132,7 +133,6 @@ function openTab(port: number, hash: string): Tab {
   };
   const timers = new Set<NodeJS.Timeout>();
   const intervals = new Set<NodeJS.Timeout>();
-  const mine: BroadcastChannel[] = [];
   const win: Record<string, { f: (e: unknown) => unknown; capture: boolean }[]> = {};
   const docListeners: Record<string, ((e: unknown) => unknown)[]> = {};
   const location = { hash, pathname: '/' };
@@ -150,12 +150,6 @@ function openTab(port: number, hash: string): Tab {
     createElement: () => new El('p'),
     addEventListener: (t: string, f: (e: unknown) => unknown) => (docListeners[t] ??= []).push(f),
   };
-  class TabChannel extends BroadcastChannel {
-    constructor(n: string) {
-      super(n);
-      mine.push(this);
-    }
-  }
   const fire = (t: string, e: unknown) => {
     for (const l of win[t] ?? []) l.f(e);
   };
@@ -171,8 +165,13 @@ function openTab(port: number, hash: string): Tab {
     setTimeout: (f: () => void, ms: number) => { const t = setTimeout(() => { timers.delete(t); f(); }, ms); timers.add(t); return t; },
     clearTimeout: (t: NodeJS.Timeout) => { clearTimeout(t); timers.delete(t); },
     setInterval: (f: () => void, ms: number) => { const t = setInterval(f, ms); intervals.add(t); return t; },
-    fetch: (path: string, init: RequestInit) => fetch(`http://127.0.0.1:${port}${path}`, init),
-    BroadcastChannel: TabChannel,
+    // A browser adds these to every fetch of the page. Origin goes with all but GET and HEAD.
+    fetch: (path: string, init: RequestInit = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const headers: Record<string, string> = { ...(init.headers as Record<string, string>), 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'cors' };
+      if (method !== 'GET' && method !== 'HEAD') headers.origin = `http://127.0.0.1:${port}`;
+      return fetch(`http://127.0.0.1:${port}${path}`, { ...init, headers });
+    },
     console,
     Date,
     URLSearchParams,
@@ -214,7 +213,6 @@ function openTab(port: number, hash: string): Tab {
       openTabs.delete(tab);
       for (const t of timers) clearTimeout(t);
       for (const t of intervals) clearInterval(t);
-      for (const c of mine) c.close();
     },
   };
   openTabs.add(tab);
@@ -244,6 +242,9 @@ test('CHECK ported: a pay tab gets to the review, Send now is disabled for 1.5 s
   try {
     await until('holder tab', () => holder.view() === 'main');
     payTab = openTab(w.port, payHash());
+    // The request waits on one line until the holder presses to look at it (13.8, key section point 7).
+    await until('the waiting line', () => holder.el('pay-ask').hidden === false);
+    assert.equal(holder.press(holder.el('pay-look')), true);
     await until('review', () => holder.view() === 'review');
     const send = holder.el('r-send');
     assert.equal(send.disabled, true);
@@ -252,10 +253,11 @@ test('CHECK ported: a pay tab gets to the review, Send now is disabled for 1.5 s
     assert.equal(holder.el('r-amount').textContent, '1,002 LMEOW');
     assert.equal(holder.el('r-door').hidden, false);
     assert.equal(holder.press(send), false);
-    // A second request while the review is open changes nothing, from a link in the wallet tab or from another pay tab.
+    // A second request while the review is open changes nothing, from a link in the wallet page or from another pay tab.
+    // The second tab's request waits in the program, and the page does not ask for it while the review is open.
     holder.hashchange(payHash({ to: STRANGER, memo: 'hello', amount: '1999' }));
     second = openTab(w.port, payHash({ amount: '1999' }));
-    await until('the second tab is told the wallet is busy', () => /already shows a payment/.test(second!.el('pay-wait').textContent));
+    await until('the second tab waits in the program', () => /waits for its window/.test(second!.el('pay-wait').textContent));
     await sleep(300);
     assert.equal(holder.el('r-to').textContent, VAULT);
     assert.equal(holder.el('r-amount').textContent, '1,002 LMEOW');
@@ -276,14 +278,21 @@ test('CHECK ported: a pay tab gets to the review, Send now is disabled for 1.5 s
 });
 
 test('CHECK ported: a pay review left open past its time sends nothing when Send now is pressed', async () => {
-  const w = await wallet();
+  // The wallet's clock is moved by the test, so the link runs out at a time the test sets (as in FIXED K8).
+  let skew = 0;
+  const w = await wallet({ doorVault: VAULT, clock: () => Date.now() + skew });
   const holder = openTab(w.port, '#k=' + w.token);
   let payTab: Tab | null = null;
   try {
     await until('holder tab', () => holder.view() === 'main');
-    payTab = openTab(w.port, payHash({ expires: String(Math.floor(Date.now() / 1000) + 2) }));
+    payTab = openTab(w.port, payHash());
+    // The request waits on one line until the holder presses to look at it (13.8, key section point 7).
+    await until('the waiting line', () => holder.el('pay-ask').hidden === false);
+    assert.equal(holder.press(holder.el('pay-look')), true);
     await until('review', () => holder.view() === 'review');
-    await sleep(3200);
+    // Past the 1.5 second hold, then the wallet's clock goes past the link's time of 15 minutes.
+    await sleep(1600);
+    skew = 16 * 60_000;
     assert.equal(holder.press(holder.el('r-send')), true);
     await until('refusal', () => /ran out/.test(holder.el('msg').textContent));
     assert.equal(w.node.received.length, 0);

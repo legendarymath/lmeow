@@ -1,4 +1,4 @@
-import { BACKUP_PUBKEY_BYTES, BACKUP_SIG_BYTES, BURN_ID_BYTES, HASH_BYTES, PUBKEY_BYTES, SIG_BYTES, encodeAddress, fromHex, isValidAddress, minFee } from '../core/index.ts';
+import { BACKUP_PUBKEY_BYTES, BACKUP_SIG_BYTES, BURN_ID_BYTES, HASH_BYTES, HEADER_BYTES, PUBKEY_BYTES, SIG_BYTES, auxEraAt, auxVersion, encodeAddress, fromHex, isValidAddress, minFee, soloVersion } from '../core/index.ts';
 import type { Params } from '../core/index.ts';
 import { getJson, NotFoundError } from './client.ts';
 import { readAccount, readBlock, readHistory, readTx } from './shapes.ts';
@@ -252,6 +252,69 @@ function sizeText(tx: Record<string, unknown>): string {
   return n === null ? '' : `${fmtInt(n)} bytes`;
 }
 
+// Below the switch height, and on a network with no switch height, this is null whatever the node says,
+// so those pages stay exactly as they were. From the switch height a block is mined alone or merge mined,
+// and its version says which. When the node's answer contradicts itself or names another version, the
+// page cannot stand behind either reading and says "not readable".
+type Mining = 'merged' | 'alone' | 'unreadable';
+
+function mining(ctx: ExplorerContext, b: BlockInfo): Mining | null {
+  if (!Number.isSafeInteger(b.height) || !auxEraAt(ctx.params, b.height)) return null;
+  const a = b.auxpow;
+  if (b.version === auxVersion(ctx.params)) return a === null || Object.values(a).every((v) => v === null) ? 'unreadable' : 'merged';
+  if (b.version === soloVersion(ctx.params)) return a === null ? 'alone' : 'unreadable';
+  return 'unreadable';
+}
+
+const NOT_READABLE = 'not readable';
+// The 4 byte length that sits between the header and the proof of a merge mined block.
+const PROOF_FRAME_BYTES = 4;
+
+// The proof size when it fits inside the block's size with the header. A proof that cannot fit makes
+// both numbers unsure.
+function proofFits(b: BlockInfo): boolean {
+  const proof = b.auxpow?.bytes ?? null;
+  return proof === null || b.strictSize === null || HEADER_BYTES + PROOF_FRAME_BYTES + proof <= b.strictSize;
+}
+
+// The rows a block page gains from the switch height on. The parent hash is plain text and never a
+// link, because the proof does not say which chain the parent belongs to.
+function miningRows(b: BlockInfo, kind: Mining): string {
+  if (kind === 'unreadable') return `\n<div><dt>Mining</dt><dd>${NOT_READABLE}</dd></div>`;
+  if (kind === 'alone') {
+    return `\n<div><dt>Mining</dt><dd>Mined alone<small>The work is in this block's own header.</small></dd></div>`;
+  }
+  const a = b.auxpow!;
+  const fits = proofFits(b);
+  // A block cannot be its own parent, so a parent hash equal to the block id is not true.
+  const parent = a.parentHash !== null && a.parentHash !== b.id.toLowerCase() ? a.parentHash : null;
+  const tree = a.treeSize !== null && a.chainIndex !== null ? `Slot ${fmtInt(a.chainIndex)} in a tree of ${fmtInt(a.treeSize)}<small>Slots count from 0.</small>` : NOT_READABLE;
+  // The sentence about the parent block stands only when the parent block row below can show it.
+  const where = parent !== null ? ' The work is in the parent block below.' : '';
+  return `
+<div><dt>Mining</dt><dd>Merge mined<small>Found by a pool that mines another chain.${where}</small></dd></div>
+<div><dt>Parent block</dt><dd>${parent !== null ? `<span class="mono">${esc(parent)}</span><small>A block of the pool's other chain. The proof does not say which chain that is.</small>` : NOT_READABLE}</dd></div>
+<div><dt>Parent version</dt><dd class="mono">${a.parentVersion !== null ? `0x${a.parentVersion.toString(16).padStart(8, '0')}` : NOT_READABLE}</dd></div>
+<div><dt>Proof size</dt><dd>${a.bytes !== null && fits ? `${fmtInt(a.bytes)} bytes` : NOT_READABLE}</dd></div>
+<div><dt>Tree slot</dt><dd>${tree}</dd></div>`;
+}
+
+// The size row from the switch height on. The first number is the body alone, which is what the limit
+// counts (src/core/consensus.ts). The second line is the whole block. A size too small to hold what it
+// must, or a body over the limit, cannot be true and reads not readable.
+function sizeRow(ctx: ExplorerContext, b: BlockInfo, kind: Mining): string {
+  const size = b.strictSize;
+  const max = ctx.params.maxBlockBodyBytes;
+  const nr = `<div><dt>Size</dt><dd>${NOT_READABLE}</dd></div>`;
+  if (size === null || kind === 'unreadable' || !proofFits(b)) return nr;
+  const proof = b.auxpow?.bytes ?? null;
+  if (kind === 'merged' && proof === null) return `<div><dt>Size</dt><dd>${NOT_READABLE}<small>${fmtInt(size)} bytes with the header and the proof.</small></dd></div>`;
+  const body = kind === 'alone' ? size - HEADER_BYTES : size - HEADER_BYTES - PROOF_FRAME_BYTES - (proof as number);
+  if (body < 0 || body > max) return nr;
+  const whole = kind === 'alone' ? 'with the header' : 'with the header and the proof';
+  return `<div><dt>Size</dt><dd>${fmtInt(body)} of ${fmtInt(max)} bytes allowed<small>${fmtInt(size)} bytes ${whole}.</small></dd></div>`;
+}
+
 async function node<T>(ctx: ExplorerContext, path: string, read: (v: unknown) => T): Promise<T> {
   return read(await getJson(`${ctx.nodeUrl}${path}`, ctx.timeoutMs));
 }
@@ -329,15 +392,22 @@ async function latest(ctx: ExplorerContext, paging: Paging, bare: boolean): Prom
   const heights: number[] = [];
   for (let h = hi; h >= lo; h--) heights.push(h);
   const blocks = await mapLimit(heights, NODE_CALLS_AT_ONCE, (h) => blockAt(ctx, h));
+  let anyMerged = false;
   const rows = blocks
     .map((b, i) => {
       const h = heights[i];
       const when = fmtWhen(ctx.now, b.timestamp);
       const id = HEX64.test(b.id) ? `<a href="/explorer/block/${b.id}">${esc(shortId(b.id, 8))}</a>` : esc(shortId(b.id, 8));
-      return `<tr data-height="${h}"><td class="num"><a href="/explorer/block/${h}">${fmtInt(h)}</a></td><td title="${esc(fmtTime(b.timestamp))}">${esc(h === 0 ? `Genesis, ${when}` : when)}</td><td class="num">${fmtInt(b.txIds.length)}</td><td class="mono">${id}</td></tr>`;
+      // A merge mined row carries a bar at its left, drawn in the margin, so the table grows no wider.
+      const merged = mining(ctx, b) === 'merged';
+      anyMerged ||= merged;
+      const height = merged
+        ? `<td class="num" title="Merge mined"><a href="/explorer/block/${h}">${fmtInt(h)}</a><span class="visually-hidden">, merge mined</span></td>`
+        : `<td class="num"><a href="/explorer/block/${h}">${fmtInt(h)}</a></td>`;
+      return `<tr data-height="${h}"${merged ? ' class="merged"' : ''}>${height}<td title="${esc(fmtTime(b.timestamp))}">${esc(h === 0 ? `Genesis, ${when}` : when)}</td><td class="num">${fmtInt(b.txIds.length)}</td><td class="mono">${id}</td></tr>`;
     })
     .join('');
-  const range = `Page ${fmtInt(page)} of ${fmtInt(last)}. Blocks ${fmtInt(hi)} to ${fmtInt(lo)}.`;
+  const range = `Page ${fmtInt(page)} of ${fmtInt(last)}. Blocks ${fmtInt(hi)} to ${fmtInt(lo)}.${anyMerged ? ' A bar at the left marks a merge mined block.' : ''}`;
   const table = `<table class="list latest"><thead><tr><th scope="col">Height</th><th scope="col">Mined</th><th scope="col">Txs</th><th scope="col">Block id</th></tr></thead><tbody id="ex-rows">${rows}</tbody></table>`;
   const pages = pager('/explorer', per, page, last, page < last, range, 'Pages of blocks');
   if (bare && page === 1) return { status: 200, title: '', body: `${summary(ctx)}${table}${pages}`, bare: true };
@@ -374,6 +444,9 @@ async function search(ctx: ExplorerContext, q: string): Promise<PageResult> {
 async function blockPage(ctx: ExplorerContext, key: string, paging: Paging): Promise<PageResult> {
   if (!/^\d{1,15}$/.test(key) && !HEX64.test(key)) return notFound(key);
   const b = await node(ctx, `/block/${key}?full=1`, readBlock);
+  // A known display limit, kept so version 1 pages stay as they were: their Size row counts the
+  // 172 byte header against the body limit. Pages from the switch height on count the body alone.
+  const kind = mining(ctx, b);
   const txRows = txTable(ctx, b, paging, `/explorer/block/${key}`);
   const nav = [
     b.height > 0 ? `<a href="/explorer/block/${b.height - 1}">Block ${fmtInt(b.height - 1)}</a>` : '',
@@ -389,9 +462,9 @@ async function blockPage(ctx: ExplorerContext, key: string, paging: Paging): Pro
 <div><dt>Block id</dt><dd class="mono">${esc(b.id)}</dd></div>
 <div><dt>Mined</dt><dd>${esc(fmtTime(b.timestamp))}, ${esc(fmtWhen(ctx.now, b.timestamp))}</dd></div>
 <div><dt>Confirmations</dt><dd>${ctx.tipHeight !== null ? fmtInt(ctx.tipHeight - b.height + 1) : 'unknown'}</dd></div>
-<div><dt>Miner</dt><dd>${addrLink(ctx, b.miner)}</dd></div>
+<div><dt>Miner</dt><dd>${addrLink(ctx, b.miner)}</dd></div>${kind ? miningRows(b, kind) : ''}
 <div><dt>Difficulty</dt><dd class="num">${esc(b.difficulty)}</dd></div>
-${b.size !== null ? `<div><dt>Size</dt><dd>${fmtInt(b.size)} of ${fmtInt(ctx.params.maxBlockBodyBytes)} bytes allowed</dd></div>` : ''}
+${kind ? sizeRow(ctx, b, kind) : b.size !== null ? `<div><dt>Size</dt><dd>${fmtInt(b.size)} of ${fmtInt(ctx.params.maxBlockBodyBytes)} bytes allowed</dd></div>` : ''}
 <div><dt>Previous block</dt><dd class="mono">${b.height > 0 ? (HEX64.test(b.prevId) ? `<a href="/explorer/block/${b.prevId}">${esc(b.prevId)}</a>` : esc(b.prevId)) : 'none, this is the first block'}</dd></div>
 </dl>
 <nav class="pager">${nav}</nav>

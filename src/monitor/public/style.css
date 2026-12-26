@@ -42,6 +42,9 @@ main.explorer .wrap{max-width:72rem}
 .list td.mono,.list .mono{font-size:.9375rem}
 td.num{font-variant-numeric:tabular-nums}
 tr.release td:first-child{color:var(--peach);font-weight:650}
+/* A merge mined block in the list: the site's 3px side bar, drawn in the margin left of the table so no column grows */
+.list.latest tr.merged td:first-child{position:relative}
+.list.latest tr.merged td:first-child:before{content:"";position:absolute;left:-.75rem;top:.55rem;bottom:.55rem;width:3px;background:var(--violet)}
 .part p.addr{max-width:none;font:var(--mono);font-size:1rem;letter-spacing:0;color:var(--ink);background:var(--panel);border:1px solid var(--edge);border-left:3px solid var(--mint);padding:.8rem 1rem;margin:1.25rem 0 1.75rem}
 .part p.release-note{border-left:3px solid var(--peach);padding-left:1em;margin-bottom:1.75rem}
 .part h1+p.lead{margin-bottom:1.75rem}

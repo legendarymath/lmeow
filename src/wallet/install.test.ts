@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, uti
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APP_EXE, INSTALL_ENV, SHORTCUT_ENV, SHORTCUT_SCRIPT, copySelf, installDir, installSelf, makeShortcuts, shortcutCommand } from './install.ts';
+import { linkCalls } from './protocol.ts';
 
 const WIN = process.platform !== 'win32' && 'the install runs on Windows only';
 
@@ -92,3 +93,55 @@ test('the first start makes one shortcut that points at the copy and shows its i
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// A folder without Windows in it, so neither PowerShell nor reg.exe can be found, whatever the code under test does.
+async function withInstall(f: (p: { self: string; exe: string; env: Record<string, string>; calls: [string, string[]][]; run: (file: string, args: string[]) => Promise<void> }) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'lmeow-install-'));
+  try {
+    const self = join(dir, 'LMEOW-Wallet-win-x64.exe');
+    writeFileSync(self, 'program');
+    const apps = join(dir, 'Programs', 'LMEOW Wallet');
+    const calls: [string, string[]][] = [];
+    const run = async (file: string, args: string[]) => void calls.push([file, args]);
+    await f({ self, exe: join(apps, APP_EXE), env: { [INSTALL_ENV]: apps, [SHORTCUT_ENV]: dir, SystemRoot: join(dir, 'no-windows-here') }, calls, run });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('the links lead to the installed program after a copy, and again when it is already there', { skip: WIN }, () => withInstall(async (p) => {
+  const reg = join(p.env.SystemRoot, 'System32', 'reg.exe');
+  const wanted = linkCalls(p.exe).map((args) => [reg, args]);
+  assert.deepEqual(await installSelf(p.self, 'win32', p.env, { build: 2, run: p.run }), { exe: p.exe, copied: true, shortcuts: false, links: { registered: true } });
+  assert.deepEqual(p.calls, wanted);
+  assert.equal(p.calls[2][1][6], `"${p.exe}" "%1"`);
+  assert.ok(!JSON.stringify(p.calls).includes('LMEOW-Wallet-win-x64.exe'), 'the downloaded file is never named');
+
+  // The same download again, then the installed program itself.
+  for (const start of [p.self, p.exe]) {
+    p.calls.length = 0;
+    assert.deepEqual(await installSelf(start, 'win32', p.env, { build: 2, run: p.run }), { exe: p.exe, copied: false, shortcuts: false, links: { registered: true } });
+    assert.deepEqual(p.calls, wanted);
+  }
+
+  // An older download is opened while a newer build is installed.
+  p.calls.length = 0;
+  writeFileSync(p.self, 'an older program');
+  assert.equal((await installSelf(p.self, 'win32', p.env, { build: 1, run: p.run }))!.copied, false);
+  assert.equal(readFileSync(p.exe, 'utf8'), 'program');
+  assert.deepEqual(p.calls, wanted);
+}));
+
+test('a test install without a runner of its own registers no links', { skip: WIN }, () => withInstall(async (p) => {
+  assert.deepEqual(await installSelf(p.self, 'win32', p.env, { build: 1 }), { exe: p.exe, copied: true, shortcuts: false });
+  assert.deepEqual(await installSelf(p.self, 'win32', p.env, { build: 1 }), { exe: p.exe, copied: false, shortcuts: false });
+}));
+
+test('the install is the same when the links cannot be registered', { skip: WIN }, () => withInstall(async (p) => {
+  const r = await installSelf(p.self, 'win32', p.env, { build: 1, run: () => { throw new Error('no'); } });
+  assert.equal(r!.copied, true);
+  assert.equal(r!.links!.registered, false);
+  assert.equal(readFileSync(p.exe, 'utf8'), 'program');
+  assert.equal(await installSelf(p.self, 'linux', p.env, { run: p.run }), null);
+  assert.deepEqual(p.calls, []);
+}));

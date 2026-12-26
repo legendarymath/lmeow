@@ -1,4 +1,5 @@
 {
   "network": "main",
-  "node": "https://node.lmeow.org"
+  "node": "https://node.lmeow.org",
+  "build": 6
 }

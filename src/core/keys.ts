@@ -8,7 +8,7 @@ import { Writer, concat, equal, toHex } from './bytes.ts';
 import { tagged } from './hash.ts';
 import { addressOf } from './address.ts';
 import { ConsensusError } from './errors.ts';
-import { EntropyError, randomSeed32 } from './entropy.ts';
+import { EntropyError, assertSystemCrypto, randomSeed32 } from './entropy.ts';
 
 const WORDS = 24;
 
@@ -116,7 +116,10 @@ export function walletKeyFromSeed(seed32: Bytes): WalletKey {
   };
 }
 
+// The signature library takes fresh random bytes from the global crypto object for every signature,
+// so the object is checked first, as before a key is made.
 export function sign(messageHash: Bytes, secretKey: Bytes): Bytes {
+  assertSystemCrypto();
   return ml_dsa65.sign(messageHash, secretKey);
 }
 
@@ -136,6 +139,7 @@ export function verify(signature: Bytes, messageHash: Bytes, publicKey: Bytes): 
 
 // A backup signature. It is 16,224 bytes and takes a few seconds to make.
 export function backupSign(messageHash: Bytes, backupSecretKey: Bytes): Bytes {
+  assertSystemCrypto();
   return slh_dsa_shake_192s.sign(messageHash, backupSecretKey);
 }
 

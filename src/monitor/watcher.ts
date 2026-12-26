@@ -36,6 +36,9 @@ export interface WatcherOptions {
   events?: boolean;
 }
 
+// How many blocks the explorer's own node may trail the best node before the explorer leaves it.
+const EXPLORER_LAG = 2;
+
 export class Watcher {
   readonly cfg: MonitorConfig;
   readonly store: AlertStore;
@@ -100,6 +103,19 @@ export class Watcher {
 
   primary(): NodeView | null {
     return this.nodes.find((n) => n.name === this.primaryName && n.status) ?? null;
+  }
+
+  // The node the explorer asks. The primary is the node with the highest block, and that can be
+  // a far node behind a doorway that answers status and blocks only. Asked for a transaction or
+  // an address, such a doorway says 404 and the explorer showed "Not found" for real payments.
+  // The first node of the settings is the one next to the monitor, with every answer. The
+  // explorer keeps to it while it is up and at most EXPLORER_LAG blocks behind the best node.
+  explorerNode(): NodeView | null {
+    const primary = this.primary();
+    const first = this.nodes[0];
+    if (!primary?.status) return primary;
+    if (first?.status && first.status.height + EXPLORER_LAG >= primary.status.height) return first;
+    return primary;
   }
 
   snapshot(): Snapshot {
